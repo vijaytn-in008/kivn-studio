@@ -20,11 +20,13 @@ from app.brain_service import (
     DEFAULT_PRODUCTION_BUDGET,
     check_asset_cooldown,
     format_already_covered_exclusion_block,
+    format_props_selection_prompt_block,
     get_assets_readiness,
     get_or_seed_channel_brain,
     normalize_ai_routing,
     normalize_audio_profile,
     normalize_emotions_list,
+    normalize_props_library,
 )
 from app.config import settings
 from app.models import (
@@ -382,6 +384,32 @@ def validate_packet_payload(
                     f"Scene {scene_num} has invalid `emotion_state` '{emotion_state}' (allowed: {', '.join(allowed_emotions)})."
                 )
 
+        # Smart Prop validation: props_in_scene required ([] allowed for pure bodyweight/floor/wall drills)
+        prop_cards = normalize_props_library(brain.props_library_json, is_calkith=is_calkith_ch)
+        props_by_key = {p["prop_key"]: p for p in prop_cards}
+        raw_props = sc_raw.get("props_in_scene")
+        if raw_props is None:
+            props_in_scene: list[str] = []
+            if prop_cards:
+                errors.append(
+                    f"Scene {scene_num} is missing required `props_in_scene` (use [] for pure bodyweight drills)."
+                )
+        elif isinstance(raw_props, list):
+            props_in_scene = [str(pk).strip().lower() for pk in raw_props if str(pk).strip()]
+        else:
+            props_in_scene = []
+            errors.append(f"Scene {scene_num} `props_in_scene` must be an array of prop_key strings.")
+        if len(props_in_scene) > 2:
+            warnings.append(f"Scene {scene_num} selects {len(props_in_scene)} props; recommend max 2 props per scene.")
+        for pk in props_in_scene:
+            pc = props_by_key.get(pk)
+            if not pc:
+                errors.append(f"Scene {scene_num} references unknown prop '{pk}'.")
+            elif not pc.get("is_active", True):
+                errors.append(f"Scene {scene_num} references inactive prop '{pk}'.")
+            elif not pc.get("reference_image_asset_id"):
+                warnings.append(f"Scene {scene_num} prop '{pk}' has no uploaded reference image yet.")
+
         visual_prompt = str(sc_raw.get("visual_prompt") or sc_raw.get("flow_prompt") or "").strip()
         if not visual_prompt:
             visual_prompt = (
@@ -417,6 +445,7 @@ def validate_packet_payload(
             "music_envelope": music_envelope,
             "emotion_state": emotion_state,
             "emotion_intensity": emotion_intensity,
+            "props_in_scene": props_in_scene,
             "active_muscles_11_group": muscles,
             "start_position": start_pos,
             "end_position": end_pos,
@@ -596,6 +625,7 @@ def build_packet_generation_prompt(db: Session, project_id: int) -> dict[str, An
     angles_list = list((vkit.get("camera_angle_matrix") or CALKITH_CAMERA_MATRIX).keys())
     emotion_cards = normalize_emotions_list(brain.emotions_json, is_calkith=bool(channel and "calkith" in (channel.name or "").lower()))
     emotion_keys = [c["emotion_key"] for c in emotion_cards]
+    props_block = format_props_selection_prompt_block(brain, is_calkith=bool(channel and "calkith" in (channel.name or "").lower()))
     exclusion_block = format_already_covered_exclusion_block(db, channel.id) if channel else ""
 
     domain_hint = "\n".join(
@@ -624,7 +654,7 @@ def build_packet_generation_prompt(db: Session, project_id: int) -> dict[str, An
 - **Allowed `character_layout_ref`:** {', '.join(VALID_LAYOUT_SLOTS)}
 - **Allowed `camera_angle`:** {', '.join(angles_list)}
 - **Allowed `active_muscles_11_group` (exact keys):** {', '.join(muscles_list)}
-{(f'- **Allowed `emotion_state` (REQUIRED on every scene):** {", ".join(emotion_keys)} — pick the emotion that fits each scene arc (e.g., frustration/tired on mistakes, surprised/relaxed_relief on the fix, little_happy/high_dopamine on the payoff) plus `emotion_intensity` (`subtle` | `moderate` | `intense`).' + chr(10)) if emotion_keys else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
+{(f'- **Allowed `emotion_state` (REQUIRED on every scene):** {", ".join(emotion_keys)} — pick the emotion that fits each scene arc (e.g., frustration/tired on mistakes, surprised/relaxed_relief on the fix, little_happy/high_dopamine on the payoff) plus `emotion_intensity` (`subtle` | `moderate` | `intense`).' + chr(10)) if emotion_keys else ''}{(props_block + chr(10)) if props_block else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
 
 ### Complete Engaging Scene Requirements
 Return BOTH top-level `concept.hook_placement` + `concept.camera_continuity_plan`, AND for EVERY scene specify:
@@ -636,7 +666,7 @@ Return BOTH top-level `concept.hook_placement` + `concept.camera_continuity_plan
 - `cut_and_edit_plan` & `scene_to_scene_transition`: Specific varied cut/edit BEFORE each video clip for viewer engagement (e.g. hard cut on transient, subtle 4% zoom punch-in, contrast freeze frame, diagram interrupt).
 - `narrator_with_assets`: How the narrator explains using our Pre-Default Approved Visual Kit assets alongside the scene action, plus `narration_line` & `voice_tone`.
 - `pacing_mode` (`ELEVATE` | `NORMAL` | `SLOW_TEACH`) & `music_envelope` (`SWELL` | `REDUCE` | `DROP_SILENT`).
-- `thumbnail_prompt`: ChatGPT image prompt (0 Flow credits) using channel visual kit & attached character reference (`#F4F3EE`, `#FFFFFF`, `#8E908B` 2H lines, `#242623` heavy 6B cross-hatching, `#191B18` deep ink — zero color accents).
+- `thumbnail_prompt`: ChatGPT image prompt (0 Flow credits) using the channel's **LOCKED Thumbnail Style** (strictly separate from the `#F4F3EE` video paper kit): white charcoal & silver chalk on matte pitch-black scratchboard (`#050505`), bold tilted chalk-white (`#F5F5F0`) 2–3 word hook top-left, small thin-bordered monospace tempo badge top-right, luminous white-chalk cross-hatching ONLY on active working muscles, stacked `X` vs `✓` form split (or active Thumbnail Way), zero color accents, clear bottom-right duration corner.
 - `seo.title`: Put searchable mistake/fix phrasing inside the FIRST 45 characters.
 - `seo.description`: 2-sentence hook + bulleted (`- `) form cues + brief safety note.
 - `seo.hashtags`: 3–5 targeted hashtags. Include `seo.pinned_comment_question` or `seo.loopable_closing_cue`.
@@ -665,6 +695,7 @@ Return STRICT JSON ONLY (no prose outside JSON):
       "music_envelope": "SWELL",
       "emotion_state": "frustration",
       "emotion_intensity": "moderate",
+      "props_in_scene": [],
       "active_muscles_11_group": ["chest_pectorals", "triceps"],
       "start_position": "High plank on hands...",
       "end_position": "Chest 2 inches above mat...",
@@ -972,6 +1003,34 @@ def reopen_gate_on_edit(db: Session, project_id: int, *, gate: str = "gate1", re
             )
         )
     return reopened
+
+
+def resolve_prop_ref_paths(db: Session, channel_id: int, prop_keys: list[str] | None) -> list[str]:
+    """Return absolute paths to approved reference images for `prop_keys` (in order)."""
+    if not prop_keys:
+        return []
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    cards = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    by_key = {c["prop_key"]: c for c in cards if c.get("is_active", True)}
+    out: list[str] = []
+    for raw_k in prop_keys:
+        pk = str(raw_k).strip().lower()
+        card = by_key.get(pk)
+        if not card or not card.get("reference_image_asset_id"):
+            continue
+        asset = (
+            db.query(Asset)
+            .filter_by(id=int(card["reference_image_asset_id"]), channel_id=channel_id, approval_status="APPROVED")
+            .first()
+        )
+        if not asset or not asset.file_path:
+            continue
+        p = (settings.data_dir / asset.file_path).resolve()
+        if p.exists() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and str(p) not in out:
+            out.append(str(p))
+    return out
 
 
 def resolve_emotion_ref_path(db: Session, channel_id: int, emotion_key: str) -> str | None:

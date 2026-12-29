@@ -255,6 +255,80 @@ def normalize_audio_profile(raw: dict[str, Any] | None, *, fallback_voice_kit: d
     return base
 
 
+CALKITH_THUMBNAIL_KIT: dict[str, Any] = {
+    "locked": True,
+    "style_name": "White Chalk on Pitch-Black Scratchboard",
+    "anchor_ref": "13226461849445275984.png + Push-Up Stacked Form-Split Thumbnail",
+    "palette": {
+        "background": "#050505",
+        "headline_chalk": "#F5F5F0",
+        "active_muscle_glow": "#FFFFFF",
+        "resting_charcoal": "#6A6C68",
+        "floor_line": "#B8B8B2",
+        "badge_border": "#B8B8B2",
+        "zero_color_accents": True,
+    },
+    "style_lock": (
+        "Strictly monochrome black-and-white hand-drawn white charcoal and silver chalk pencil illustration "
+        "on textured matte pitch-black scratchboard paper (#050505). Zero color accents, zero neon, zero red or green, "
+        "zero realistic photo look, zero digital UI overlays. Same lean, naturally athletic, shirtless ~20-year-old male "
+        "calisthenics training partner with messy textured short dark hair, modest dark-charcoal mid-thigh athletic shorts, barefoot. "
+        "Luminous glowing white-chalk cross-hatching and silver rim highlights ONLY on active working muscles while the rest of the "
+        "body stays darker charcoal. Top-left: 2 to 3 massive, slightly tilted, stacked uppercase chalk-white (#F5F5F0) headline words "
+        "with realistic chalk-dust texture and a rough chalk underline swoosh. Upper-right: small crisp thin-bordered rectangular "
+        "monospace tempo badge (e.g. 'L1 · 2-1-1 TEMPO' or 'L1 · 2s HOLD'). Bottom-right corner kept completely clear for YouTube's duration badge."
+    ),
+    "unique_signature": (
+        "Calkith Training's unmistakable thumbnail signature: pitch-black #050505 scratchboard background (deliberately inverted "
+        "from the warm #F4F3EE video sketchbook so thumbnails pop aggressively in the Shorts feed), raw white-chalk anatomical muscle glow "
+        "highlighting ONLY the target muscle group, broken dashed chalk curve ('X') vs crisp straight dashed alignment line ('✓'), "
+        "slightly tilted 2-3 word chalk hook top-left, and one minimal monospace tempo badge top-right."
+    ),
+    "active_way": "stacked_form_split",
+    "layout_ways": [
+        {
+            "key": "stacked_form_split",
+            "label": "Stacked Form Split (X vs ✓)",
+            "use_for": "Form-fix Shorts & beginner mistake corrections",
+            "description": (
+                "Two stacked strict 90-degree lateral side-profile panels on minimal straight chalk floor lines: "
+                "TOP panel marked with rough chalk 'X' showing the wrong form with a broken curved dashed alignment line; "
+                "BOTTOM panel marked with bold chalk checkmark '✓' showing textbook form with a crisp straight dashed alignment line "
+                "and luminous glowing white-chalk cross-hatching on the target muscles."
+            ),
+        },
+        {
+            "key": "peak_pose_glow",
+            "label": "Peak Pose Glow",
+            "use_for": "Skill breakthroughs, holds & strength challenges",
+            "description": (
+                "Single dramatic off-center peak-hold freeze pose against deep matte pitch-black scratchboard with fine vertical chalk grain. "
+                "Intense luminous white-chalk cross-hatching and silver rim light blaze ONLY on the target working muscles while the rest of the body "
+                "fades into moody dark charcoal."
+            ),
+        },
+        {
+            "key": "progression_ladder",
+            "label": "Progression Ladder (L1 → L3)",
+            "use_for": "Can't-do-1-rep progression & regression Shorts",
+            "description": (
+                "Clean 2- or 3-tier diagonal progression sketch showing easier variation → intermediate → target rep, connected by thin dashed "
+                "white-chalk arrows and small monospace level tags ('L1', 'L2', 'L3'), with the final target pose highlighted brightest."
+            ),
+        },
+        {
+            "key": "mistake_closeup_callout",
+            "label": "Joint / Angle Close-Up Callout",
+            "use_for": "Pain-fix Shorts (shoulder, wrist, lower back, knee)",
+            "description": (
+                "Tight high-impact close-up framing around the problem joint or angle (e.g. flared elbow vs tucked 45° elbow, arched lower back vs tucked pelvis) "
+                "with bold chalk direction arrows and crisp hand-drawn 'X' / '✓' markers."
+            ),
+        },
+    ],
+}
+
+
 def normalize_visual_kit(
     raw: dict[str, Any] | None,
     *,
@@ -327,6 +401,19 @@ def normalize_visual_kit(
             c0["layouts"] = layouts
             chars[0] = c0
             out["characters"] = chars
+        if not isinstance(out.get("thumbnail_kit"), dict) or not out["thumbnail_kit"].get("style_lock"):
+            out["thumbnail_kit"] = json.loads(json.dumps(CALKITH_THUMBNAIL_KIT))
+        else:
+            tk = dict(out["thumbnail_kit"])
+            if not tk.get("palette"):
+                tk["palette"] = json.loads(json.dumps(CALKITH_THUMBNAIL_KIT["palette"]))
+            if not tk.get("unique_signature"):
+                tk["unique_signature"] = CALKITH_THUMBNAIL_KIT["unique_signature"]
+            if not tk.get("layout_ways"):
+                tk["layout_ways"] = json.loads(json.dumps(CALKITH_THUMBNAIL_KIT["layout_ways"]))
+            if not tk.get("active_way"):
+                tk["active_way"] = "stacked_form_split"
+            out["thumbnail_kit"] = tk
     return out
 
 
@@ -973,6 +1060,193 @@ def is_content_already_covered(
     return False, None
 
 
+PROP_CATEGORIES: tuple[str, ...] = (
+    "home_furniture",
+    "everyday_object",
+    "hanging_surface",
+    "sports",
+    "custom",
+)
+
+
+def _make_calkith_prop_prompt(label: str, visual_description: str, interaction_physics: str) -> str:
+    return (
+        "Create a clean standalone monochrome graphite-and-charcoal sketch prop reference illustration on seamless warm "
+        "off-white sketchbook paper (strictly black-and-white greyscale, zero color accents, zero human figures). "
+        f"Prop: {label}. Visual details: {visual_description} Grounding cues: {interaction_physics} "
+        "Centered three-quarter studio view showing full structure and straight resting shadow on the floor line. "
+        "Delicate light pencil outlines, bold charcoal cross-hatching for weight and edges. No text, no watermarks, no background clutter."
+    )
+
+
+DEFAULT_CALKITH_PROPS: list[dict[str, Any]] = [
+    {
+        "prop_key": "rectangular_chair",
+        "label": "Rectangular Chair",
+        "category": "home_furniture",
+        "when_to_use": "Use for incline push-ups, decline push-ups, Bulgarian split squats, tricep dips, couch or hip-flexor stretches, and elevated step-ups.",
+        "interaction_physics": "Palms or feet planted flat on the solid edge, all four chair legs stay rock-solid on the floor line with zero sliding, tipping, or floating.",
+        "visual_description": "Sturdy minimalist rectangular wooden or metal-frame chair with clean straight legs, flat rectangular seat, and simple upright backrest rendered in crisp monochrome charcoal sketch lines.",
+        "generation_prompt": _make_calkith_prop_prompt(
+            "Rectangular Chair",
+            "Sturdy minimalist rectangular chair with clean straight legs, flat seat, and simple upright backrest.",
+            "All four straight legs rest firmly on a clean horizontal floor line with grounded contact shadows.",
+        ),
+        "reference_image_asset_id": None,
+        "status": "PENDING",
+        "is_active": True,
+    },
+    {
+        "prop_key": "bath_towel",
+        "label": "Bath Towel",
+        "category": "everyday_object",
+        "when_to_use": "Use for standing or anchor towel rows, shoulder dislocates, floor slide drills, isometric pulling drills, and knee padding.",
+        "interaction_physics": "Hands grip the towel firmly with natural taut fabric tension during pulls; when folded under knees or sliding on the floor, edges stay flat against the floor line.",
+        "visual_description": "Thick folded or rolled cotton bath towel with soft charcoal weave shading, clean hem lines, and realistic fabric creases in monochrome graphite sketch style.",
+        "generation_prompt": _make_calkith_prop_prompt(
+            "Bath Towel",
+            "Thick folded and rolled cotton bath towel with subtle woven texture lines and clean folded creases.",
+            "Rests flat on the sketchbook floor line with soft grounded contact shadow underneath.",
+        ),
+        "reference_image_asset_id": None,
+        "status": "PENDING",
+        "is_active": True,
+    },
+    {
+        "prop_key": "sports_ball",
+        "label": "Sports Ball",
+        "category": "sports",
+        "when_to_use": "Use for adductor or inner-thigh squeezes, uneven offset push-ups, core pass-throughs, and balance stability drills.",
+        "interaction_physics": "Slightly compresses or stays locked under steady hand/knee pressure with firm contact against the floor or inner thighs; zero drifting or levitating.",
+        "visual_description": "Standard round football or basketball drawn in crisp monochrome charcoal panel lines with subtle rounded shading and crisp white rim highlight.",
+        "generation_prompt": _make_calkith_prop_prompt(
+            "Sports Ball",
+            "Standard round football or basketball with crisp dark charcoal seam panel lines and rounded graphite shading.",
+            "Sits solidly on the floor line with a tight dark contact shadow directly underneath.",
+        ),
+        "reference_image_asset_id": None,
+        "status": "PENDING",
+        "is_active": True,
+    },
+    {
+        "prop_key": "pullup_bar",
+        "label": "Pull-Up Bar",
+        "category": "hanging_surface",
+        "when_to_use": "Use for dead hangs, scapular pull-ups, negative pull-ups, standard pull-ups, and hanging knee raises when a bar is used.",
+        "interaction_physics": "Hands wrap completely over the horizontal bar with firm knuckle grip; bar remains rigid and level across the upper frame while body hangs vertically with natural gravity.",
+        "visual_description": "Minimalist straight horizontal pull-up bar anchored cleanly between sturdy vertical supports at the top frame, drawn in crisp dark charcoal sketch strokes.",
+        "generation_prompt": _make_calkith_prop_prompt(
+            "Pull-Up Bar",
+            "Minimalist straight horizontal steel pull-up bar anchored firmly between two clean vertical side posts at the top of the frame.",
+            "Rigid straight horizontal bar with subtle charcoal grip texture and clean vertical architectural anchoring.",
+        ),
+        "reference_image_asset_id": None,
+        "status": "PENDING",
+        "is_active": True,
+    },
+    {
+        "prop_key": "concrete_house_slab",
+        "label": "Concrete House Slab",
+        "category": "hanging_surface",
+        "when_to_use": "Use for no-bar home hanging, scapular pulls, grip hangs, and home pull-up progressions using household architecture (always include a brief safety check note to confirm the ledge is solid structural concrete).",
+        "interaction_physics": "Fingers hook solidly over the square structural concrete edge; concrete slab stays completely immovable in the upper frame. Always include a brief safety check note confirming solid structural concrete before hanging.",
+        "visual_description": "Solid overhead concrete house slab or sturdy doorway concrete lintel ledge with a clean thick architectural edge, subtle stippled concrete charcoal texture, and strong underside shading.",
+        "generation_prompt": _make_calkith_prop_prompt(
+            "Concrete House Slab",
+            "Solid overhead concrete house slab and sturdy doorway concrete lintel ledge with a thick clean flat architectural edge and subtle stippled stone texture.",
+            "Heavy immovable structural edge anchored across the upper frame with crisp shadow beneath the overhang.",
+        ),
+        "reference_image_asset_id": None,
+        "status": "PENDING",
+        "is_active": True,
+    },
+]
+
+
+def normalize_props_library(raw: Any, *, is_calkith: bool = False) -> list[dict[str, Any]]:
+    """Return normalized prop cards strictly preserving user edits; seed 5 starters only when empty on Calkith."""
+    items = raw if isinstance(raw, list) else []
+    if not items:
+        return json.loads(json.dumps(DEFAULT_CALKITH_PROPS)) if is_calkith else []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        key = re.sub(r"[^a-z0-9_]+", "_", str(entry.get("prop_key") or entry.get("label") or "").strip().lower()).strip("_")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        cat = str(entry.get("category") or "custom").strip().lower()
+        if cat not in PROP_CATEGORIES:
+            cat = "custom"
+        status = str(entry.get("status") or "PENDING").strip().upper()
+        if status not in ("PENDING", "APPROVED"):
+            status = "PENDING"
+        aid = entry.get("reference_image_asset_id")
+        try:
+            aid_int = int(aid) if aid is not None and str(aid).strip() != "" else None
+        except (TypeError, ValueError):
+            aid_int = None
+        out.append(
+            {
+                "prop_key": key,
+                "label": str(entry.get("label") or key.replace("_", " ").title()).strip()[:80],
+                "category": cat,
+                "when_to_use": _strip_hex_codes(str(entry.get("when_to_use") or "").strip()),
+                "interaction_physics": _strip_hex_codes(str(entry.get("interaction_physics") or "").strip()),
+                "visual_description": _strip_hex_codes(str(entry.get("visual_description") or "").strip()),
+                "generation_prompt": _strip_hex_codes(str(entry.get("generation_prompt") or "").strip()),
+                "reference_image_asset_id": aid_int,
+                "status": status,
+                "is_active": bool(entry.get("is_active", True)),
+            }
+        )
+    return out
+
+
+def format_props_selection_prompt_block(brain: ChannelBrain | None, *, is_calkith: bool = False) -> str:
+    """Build compact smart-prop catalog + strict selection rules for Claude/ChatGPT/Gemini prompts."""
+    if not brain:
+        return ""
+    cards = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    active = [c for c in cards if c.get("is_active", True)]
+    if not active:
+        return ""
+    lines = ["**Reusable Props Library (Smart Selection Rules — NEVER force props):**"]
+    for c in active:
+        lines.append(f"- `{c['prop_key']}` ({c['label']}): {c['when_to_use']}")
+    lines.append(
+        "- DEFAULT `props_in_scene` to `[]` (empty array) for pure bodyweight, floor, or wall exercises.\n"
+        "- Select 1 prop (max 2) ONLY when the exercise biomechanics genuinely require it according to `when_to_use`.\n"
+        "- Keep prop consistency across consecutive scenes of the same drill (do not swap `pullup_bar` to `concrete_house_slab` mid-drill unless explicitly showing a home alternative)."
+    )
+    return "\n".join(lines)
+
+
+def format_props_flow_instructions(brain: ChannelBrain | None, prop_keys: list[str] | None, *, is_calkith: bool = False) -> str:
+    """Plain-English (zero #HEX) prop description + physics for Google Flow, or empty-floor directive when none."""
+    keys = [str(k).strip().lower() for k in (prop_keys or []) if str(k).strip()]
+    if not keys:
+        return "clean empty warm sketchbook floor, zero furniture, zero extra props"
+    if not brain:
+        return ""
+    cards = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    by_key = {c["prop_key"]: c for c in cards}
+    parts: list[str] = []
+    for k in keys:
+        card = by_key.get(k)
+        if not card:
+            continue
+        desc = _strip_hex_codes(card.get("visual_description") or "")
+        phys = _strip_hex_codes(card.get("interaction_physics") or "")
+        seg = f"Prop ({card['label']}): {desc}"
+        if phys:
+            seg += f" Physics: {phys}"
+        parts.append(seg.strip())
+    return " | ".join(parts)
+
+
 def get_or_seed_channel_brain(db: Session, channel_id: int) -> ChannelBrain:
     """Fetch existing ChannelBrain or seed strictly for `channel_id` (zero cross-channel leakage)."""
     channel = db.query(Channel).filter_by(id=channel_id).first()
@@ -1014,6 +1288,9 @@ def get_or_seed_channel_brain(db: Session, channel_id: int) -> ChannelBrain:
         if not brain.emotions_json and is_calkith:
             brain.emotions_json = json.loads(json.dumps(DEFAULT_CALKITH_EMOTIONS))
             changed = True
+        if not brain.props_library_json and is_calkith:
+            brain.props_library_json = json.loads(json.dumps(DEFAULT_CALKITH_PROPS))
+            changed = True
         if changed:
             db.commit()
             db.refresh(brain)
@@ -1036,6 +1313,7 @@ def get_or_seed_channel_brain(db: Session, channel_id: int) -> ChannelBrain:
         editing_profile_json=cfg["editing_profile_json"],
         audio_profile_json=cfg["audio_profile_json"],
         emotions_json=json.loads(json.dumps(DEFAULT_CALKITH_EMOTIONS)) if is_calkith else [],
+        props_library_json=json.loads(json.dumps(DEFAULT_CALKITH_PROPS)) if is_calkith else [],
         review_status=cfg["review_status"],
         seeded_notes=seeded_notes,
     )
@@ -1390,6 +1668,7 @@ def assemble_stage_prompt(
 
     emotion_cards = normalize_emotions_list(brain.emotions_json, is_calkith=_is_calkith_channel(channel))
     emotion_keys = [e["emotion_key"] for e in emotion_cards]
+    props_block = format_props_selection_prompt_block(brain, is_calkith=_is_calkith_channel(channel))
     exclusion_block = format_already_covered_exclusion_block(db, channel_id)
 
     if stage in ("research", "creative"):
@@ -1423,6 +1702,13 @@ def assemble_stage_prompt(
             if emotion_keys
             else ""
         )
+        prop_rule = (
+            "10. `props_in_scene` (array of valid active `prop_key`s; DEFAULT to `[]` for pure bodyweight/floor/wall drills — max 2 only when required by `when_to_use`).\n"
+            if props_block
+            else ""
+        )
+        if props_block:
+            sections.append(props_block)
         sections.append(
             "**Required Engaging Scene Parameters (ALL Mandatory):**\n"
             "1. `environment`: Locked consistent setting from Pre-Default Environment.\n"
@@ -1434,6 +1720,7 @@ def assemble_stage_prompt(
             "7. `narrator_with_assets` + `narration`: How the narrator explains using our Pre-Default Approved Assets, matched in voice tone & seconds.\n"
             "8. `pacing_mode` (`ELEVATE` | `NORMAL` | `SLOW_TEACH`) & `music_envelope` (`SWELL` | `REDUCE` | `DROP_SILENT`).\n"
             + emotion_rule
+            + prop_rule
             + f"**Scene Budget:** Split **{target_total_sec}s** into {budget.get('min_scenes', 4)}-{budget.get('max_scenes', 6)} scenes "
             f"(<= {budget.get('max_flow_credits', 48)} Flow credits total)."
         )
@@ -1464,6 +1751,8 @@ def assemble_stage_prompt(
                 f"**Emotion & Expression States:** Choose `emotion_state` from [{', '.join(emotion_keys)}] and "
                 "`emotion_intensity` (`subtle` | `moderate` | `intense`) per scene to match the story arc."
             )
+        if props_block:
+            sections.append(props_block)
         sections.append(
             "**Required Distinct Scene Specs:** Include explicit consistent `camera_angle` (without breaking continuity across cuts), "
             "`elevation` (where the elevation is: floor_level, eye_level, low_angle_15_up, high_45_down, overhead_top_down), "
@@ -1488,6 +1777,12 @@ def assemble_stage_prompt(
     elif stage == "thumbnail":
         from app.packet_service import build_monochrome_thumbnail_prompt
 
+        tk = dict((vkit.get("thumbnail_kit") or {}))
+        active_way_key = str((extra or {}).get("thumbnail_way") or tk.get("active_way") or "stacked_form_split")
+        active_way = next(
+            (w for w in (tk.get("layout_ways") or []) if isinstance(w, dict) and w.get("key") == active_way_key),
+            None,
+        )
         thumb_fmt = project.format if project else str((extra or {}).get("video_format") or brain.default_format or "short")
         thumb_base = build_monochrome_thumbnail_prompt(
             title=topic or channel.name,
@@ -1499,9 +1794,20 @@ def assemble_stage_prompt(
             hook_words=str((extra or {}).get("hook_words") or ""),
             tempo_badge=str((extra or {}).get("tempo_badge") or "L1 · 2-1-1 TEMPO"),
         )
+        kit_lines = []
+        if tk.get("style_lock"):
+            kit_lines.append(f"**Locked Thumbnail Style ({tk.get('style_name', 'Thumbnail Style')}):** {tk['style_lock']}")
+        if tk.get("palette"):
+            pal_str = ", ".join(f"{k}={v}" for k, v in tk["palette"].items())
+            kit_lines.append(f"**Locked Thumbnail Palette (Separate from Video Style):** {pal_str}")
+        if tk.get("unique_signature"):
+            kit_lines.append(f"**Channel Unique Thumbnail Signature:** {tk['unique_signature']}")
+        if active_way:
+            kit_lines.append(f"**Active Thumbnail Way (`{active_way['key']}` — {active_way['label']}):** {active_way['description']}")
         sections.append(
-            "**Thumbnail Rules (ChatGPT 0-credit route — White Chalk on Pitch-Black Scratchboard #050505, anchor 13226461849445275984.png):**\n"
-            f"{thumb_base}"
+            "**Thumbnail Rules (ChatGPT 0-credit route — strictly separate from #F4F3EE video kit):**\n"
+            + ("\n".join(kit_lines) + "\n\n" if kit_lines else "")
+            + thumb_base
         )
 
     elif stage == "music":

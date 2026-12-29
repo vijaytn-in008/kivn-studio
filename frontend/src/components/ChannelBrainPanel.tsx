@@ -22,6 +22,8 @@ import {
 import { apiGet, apiSend } from "../api";
 import { ChannelResearchRunner } from "./ChannelResearchRunner";
 import { EmotionsPackSection } from "./EmotionsPackSection";
+import { PropsLibrarySection } from "./PropsLibrarySection";
+import { ThumbnailKitSection } from "./ThumbnailKitSection";
 import { EmptyState } from "./ui/Primitives";
 import { StatusBadge } from "./ui/StatusBadge";
 
@@ -1024,6 +1026,23 @@ export function ChannelBrainPanel({
             onRefresh={loadBrain}
             onNotice={onNotice}
           />
+
+          <PropsLibrarySection
+            channelId={channelId}
+            propsLibrary={brain.props_library || []}
+            onRefresh={loadBrain}
+            onNotice={onNotice}
+          />
+
+          {vkit.thumbnail_kit && (
+            <ThumbnailKitSection
+              thumbnailKit={vkit.thumbnail_kit}
+              onSave={async (nextTk) => {
+                await saveBrainPatch({ visual_kit: { ...vkit, thumbnail_kit: nextTk } }, "Saved locked Thumbnail Style & Ways.");
+              }}
+              onNotice={onNotice}
+            />
+          )}
 
           {(brain.visual_kit_assets || []).length > 0 && (
             <div className="panel">

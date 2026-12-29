@@ -529,6 +529,7 @@ def test_full_channel_standards_scene_fields_and_48_credit_cap(viral_env):
             "music_envelope": "SWELL" if num == 1 else "REDUCE",
             "emotion_state": "frustration" if num == 1 else "relaxed_relief",
             "emotion_intensity": "moderate",
+            "props_in_scene": [],
             "active_muscles_11_group": ["core_abs"],
             "start_position": "Lying supine knees bent",
             "end_position": "Low back glued to floor",

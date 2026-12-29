@@ -178,6 +178,7 @@ def test_emotion_upload_approve_generate_and_flow_injection(env, monkeypatch):
     for sc in bad_pkt["scenes"]:
         sc["emotion_state"] = "frustration"
         sc["emotion_intensity"] = "intense"
+        sc["props_in_scene"] = []
     res_good = validate_packet_payload(bad_pkt, db=db, channel_id=calkith.id)
     assert not any("emotion_state" in err for err in res_good["errors"])
 

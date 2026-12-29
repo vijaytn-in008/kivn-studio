@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Copy, Download, ExternalLink, Image as ImageIcon, Lock, Play, ShieldCheck, Upload } from "lucide-react";
+import { CheckCircle2, Copy, Download, ExternalLink, Image as ImageIcon, Lock, Play, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { apiGet, apiSend, ProjectItem } from "../api";
 import { StatusBadge } from "./ui/StatusBadge";
 
@@ -529,13 +529,33 @@ export function PublishingPanel({
         </div>
 
         {state?.thumbnail_path && (
-          <div style={{ marginTop: 12 }}>
-            <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>Thumbnail preview:</div>
+          <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
+            <div className="muted" style={{ fontSize: 11 }}>Thumbnail preview:</div>
             <img
               src={`/api/publishing/projects/${project.id}/thumbnail?v=${thumbNonce}`}
               alt="Video thumbnail preview"
               style={{ maxWidth: 260, borderRadius: "var(--r-md)", border: "1px solid var(--steel)" }}
             />
+            <button
+              className="btn danger sm"
+              disabled={busy !== null}
+              onClick={async () => {
+                setBusy("del-thumb");
+                try {
+                  await apiSend(`/api/publishing/projects/${project.id}/thumbnail`, "DELETE");
+                  setThumbNonce(Date.now());
+                  onNotice("info", "Deleted thumbnail image — upload the right one whenever ready.");
+                  await loadState();
+                  await onRefresh();
+                } catch (err) {
+                  onNotice("error", err instanceof Error ? err.message : String(err));
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            >
+              <Trash2 size={12} /> {busy === "del-thumb" ? "Deleting..." : "Delete Thumbnail"}
+            </button>
           </div>
         )}
       </div>

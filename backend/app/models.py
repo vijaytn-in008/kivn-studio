@@ -440,6 +440,7 @@ class ChannelBrain(Base):
     editing_profile_json: Mapped[dict] = mapped_column(JSON, default=dict)
     audio_profile_json: Mapped[dict] = mapped_column(JSON, default=dict)
     emotions_json: Mapped[list] = mapped_column(JSON, default=list)
+    props_library_json: Mapped[list] = mapped_column(JSON, default=list)
     review_status: Mapped[str] = mapped_column(String(30), default="PENDING_REVIEW")  # PENDING_REVIEW | APPROVED
     seeded_notes: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

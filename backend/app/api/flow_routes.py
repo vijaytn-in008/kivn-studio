@@ -83,6 +83,7 @@ def _build_full_flow_prompt(
     video_format: str = "short",
     timing_data: dict[str, Any] | None = None,
     emotion_cues: str = "",
+    props_instructions: str = "",
 ) -> str:
     """Single source of truth for complete copy/paste & Prepare-in-Flow scene prompt.
 
@@ -120,6 +121,9 @@ def _build_full_flow_prompt(
 
     if (emotion_cues or "").strip():
         parts.append(f"Character Expression & Body Language: {emotion_cues.strip()}")
+
+    if (props_instructions or "").strip():
+        parts.append(f"Scene Props & Grounding: {props_instructions.strip()}")
 
     if silent_mode:
         parts.append(
@@ -214,7 +218,7 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
                     }
                 )
         if not refs:
-            from app.models import ProductionPacket
+            from app.models import Channel, ProductionPacket
             from app.packet_service import resolve_matched_sketch_layout_refs
 
             pkt = db.query(ProductionPacket).filter_by(project_id=project.id).first()
@@ -236,17 +240,27 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
                     }
                 )
         from app.audio_first_service import load_project_timing_json
-        from app.brain_service import format_emotion_flow_cues, get_or_seed_channel_brain
-        from app.models import ProductionPacket as _PKT
+        from app.brain_service import format_emotion_flow_cues, format_props_flow_instructions, get_or_seed_channel_brain
+        from app.models import Channel as _CH, ProductionPacket as _PKT
         timing_data = load_project_timing_json(project.id)
         _pkt = db.query(_PKT).filter_by(project_id=project.id).first()
         _msc = next((s for s in (_pkt.scenes_json or []) if int(s.get("scene_number") or 0) == sc.scene_number), None) if _pkt else None
+        _ch = db.query(_CH).filter_by(id=project.channel_id).first()
+        _is_cal = bool(_ch and "calkith" in (_ch.name or "").lower())
         _em_k = str((_msc or {}).get("emotion_state") or "").strip()
         _em_i = str((_msc or {}).get("emotion_intensity") or "moderate").strip()
+        _prop_keys = list((_msc or {}).get("props_in_scene") or [])
         _brain = get_or_seed_channel_brain(db, project.channel_id)
         _em_cues = format_emotion_flow_cues(_brain, _em_k, _em_i) if _em_k else ""
+        _prop_instr = format_props_flow_instructions(_brain, _prop_keys, is_calkith=_is_cal) if _pkt else ""
         stats = _estimate_speech_stats(sc)
-        full_prompt = _build_full_flow_prompt(sc, video_format=project.format, timing_data=timing_data, emotion_cues=_em_cues)
+        full_prompt = _build_full_flow_prompt(
+            sc,
+            video_format=project.format,
+            timing_data=timing_data,
+            emotion_cues=_em_cues,
+            props_instructions=_prop_instr,
+        )
         items.append(
             {
                 "scene_id": sc.id,
@@ -351,9 +365,9 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
         raise HTTPException(status_code=404, detail="Scene not found.")
     project = db.query(Project).filter_by(id=scene.project_id).first()
     from app.audio_first_service import load_project_timing_json
-    from app.brain_service import format_emotion_flow_cues, get_or_seed_channel_brain
-    from app.models import ProductionPacket
-    from app.packet_service import resolve_emotion_ref_path, resolve_matched_sketch_layout_refs
+    from app.brain_service import format_emotion_flow_cues, format_props_flow_instructions, get_or_seed_channel_brain
+    from app.models import Channel, ProductionPacket
+    from app.packet_service import resolve_emotion_ref_path, resolve_matched_sketch_layout_refs, resolve_prop_ref_paths
 
     timing_data = load_project_timing_json(scene.project_id)
     pkt = db.query(ProductionPacket).filter_by(project_id=project.id).first() if project else None
@@ -363,15 +377,20 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
         else None
     )
     brain = get_or_seed_channel_brain(db, project.channel_id) if project else None
+    ch_obj = db.query(Channel).filter_by(id=project.channel_id).first() if project else None
+    is_cal = bool(ch_obj and "calkith" in (ch_obj.name or "").lower())
     em_key = str((matched_sc or {}).get("emotion_state") or "").strip()
     em_int = str((matched_sc or {}).get("emotion_intensity") or "moderate").strip()
+    prop_keys = list((matched_sc or {}).get("props_in_scene") or [])
     em_cues = format_emotion_flow_cues(brain, em_key, em_int) if (brain and em_key) else ""
+    prop_instr = format_props_flow_instructions(brain, prop_keys, is_calkith=is_cal) if (brain and pkt) else ""
 
     prompt_text = _build_full_flow_prompt(
         scene,
         video_format=project.format if project else "short",
         timing_data=timing_data,
         emotion_cues=em_cues,
+        props_instructions=prop_instr,
     )
     if not prompt_text:
         raise HTTPException(status_code=400, detail="Scene has no Flow prompt yet. Complete Visual Direction first.")
@@ -379,8 +398,12 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
     # Track this scene as the active Playwright & Downloads capture target
     set_active_flow_target(db, scene.project_id, scene.id)
 
-    # Resolve ONLY this scene's matched approved @Calkith_Sketch layout ref (+ approved emotion portrait if set)
+    # Hard MAX-3 Flow Reference Priority:
+    # 1. Character pose layout
+    # 2. Primary prop reference image
+    # 3. Emotion reference portrait (or secondary layout/character)
     ref_paths: list[str] = []
+    char_refs: list[str] = []
     if scene.reference_asset_ids and project:
         assets = db.query(Asset).filter(
             Asset.channel_id == project.channel_id,
@@ -390,17 +413,28 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
         for a in assets:
             candidate = (settings.data_dir / a.file_path).resolve()
             if candidate.exists() and candidate.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-                ref_paths.append(str(candidate))
+                char_refs.append(str(candidate))
     elif project:
         layout_hint = str((matched_sc or {}).get("character_layout_ref") or "")
         refs = resolve_matched_sketch_layout_refs(db, project.channel_id, layout_hint or scene.camera_angle or "")
         if refs:
-            ref_paths.append(refs[0]["abs_path"])
+            char_refs.append(refs[0]["abs_path"])
 
-    if project and em_key:
+    if char_refs:
+        ref_paths.append(char_refs[0])
+    if project and prop_keys:
+        for pr in resolve_prop_ref_paths(db, project.channel_id, prop_keys):
+            if pr not in ref_paths and len(ref_paths) < 3:
+                ref_paths.append(pr)
+                break  # primary prop ref takes slot #2
+    if project and em_key and len(ref_paths) < 3:
         em_ref = resolve_emotion_ref_path(db, project.channel_id, em_key)
         if em_ref and em_ref not in ref_paths:
             ref_paths.append(em_ref)
+    for extra_ref in char_refs[1:]:
+        if extra_ref not in ref_paths and len(ref_paths) < 3:
+            ref_paths.append(extra_ref)
+    ref_paths = ref_paths[:3]
 
     routed_account_key = (payload.account_key or "").strip() or None
     if not routed_account_key and project:
@@ -503,10 +537,12 @@ async def upload_and_verify_clip(
     content = await file.read()
     if len(content) > 250 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Clip exceeds 250 MB safety cap.")
-    dest.write_bytes(content)
+    from starlette.concurrency import run_in_threadpool
 
-    # Real ffprobe verification — NEVER mark a scene COMPLETED unless verified!
-    probe = verify_video_clip(dest)
+    await run_in_threadpool(dest.write_bytes, content)
+
+    # Real ffprobe verification in threadpool (never blocks asyncio event loop during polls!)
+    probe = await run_in_threadpool(verify_video_clip, dest)
     clip = GeneratedClip(
         project_id=scene.project_id,
         scene_id=scene.id,

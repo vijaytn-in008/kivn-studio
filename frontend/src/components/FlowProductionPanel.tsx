@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
@@ -103,8 +103,11 @@ export function FlowProductionPanel({
     }
   };
 
+  const scanInFlightRef = useRef(false);
   const scanDownloads = useCallback(
     async (silent = false) => {
+      if (scanInFlightRef.current) return;
+      scanInFlightRef.current = true;
       if (!silent) setBusy("scan");
       try {
         const res = await apiSend<any>(
@@ -130,6 +133,7 @@ export function FlowProductionPanel({
       } catch (err) {
         if (!silent) onNotice("error", err instanceof Error ? err.message : String(err));
       } finally {
+        scanInFlightRef.current = false;
         if (!silent) setBusy(null);
       }
     },
@@ -175,10 +179,16 @@ export function FlowProductionPanel({
 
   const uploadClip = async (sceneId: number, file: File) => {
     setBusy(`up-${sceneId}`);
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 60000);
     try {
       const fd = new FormData();
       fd.append("file", file);
-      const res = await fetch(`/api/flow/scenes/${sceneId}/upload-clip`, { method: "POST", body: fd });
+      const res = await fetch(`/api/flow/scenes/${sceneId}/upload-clip`, {
+        method: "POST",
+        body: fd,
+        signal: ctrl.signal,
+      });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
       if (data.verified) {
@@ -189,8 +199,15 @@ export function FlowProductionPanel({
       await loadQueue();
       await onRefresh();
     } catch (err) {
-      onNotice("error", err instanceof Error ? err.message : String(err));
+      const msg =
+        err instanceof DOMException && err.name === "AbortError"
+          ? "Upload/verification timed out after 60s — restart the backend and try again."
+          : err instanceof Error
+          ? err.message
+          : String(err);
+      onNotice("error", msg);
     } finally {
+      window.clearTimeout(timer);
       setBusy(null);
     }
   };
@@ -279,6 +296,25 @@ export function FlowProductionPanel({
             </label>
             <button className="btn sm" disabled={busy !== null} onClick={() => void scanDownloads(false)}>
               <RefreshCw size={12} /> {busy === "scan" ? "Scanning..." : "Scan Downloads"}
+            </button>
+            <button
+              className="btn sm"
+              disabled={busy !== null}
+              title="Ignore older files in ~/Downloads and only auto-import new files saved from now on"
+              onClick={async () => {
+                setBusy("reset-watch");
+                try {
+                  await apiSend("/api/flow/downloads-config", "PUT", { reset_watch_since: true });
+                  onNotice("ok", "Watch timestamp reset to now — only new Downloads will be auto-imported.");
+                  await loadQueue();
+                } catch (err) {
+                  onNotice("error", err instanceof Error ? err.message : String(err));
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            >
+              <RotateCcw size={12} /> {busy === "reset-watch" ? "Resetting..." : "Reset Watch Timestamp"}
             </button>
             <button className="btn sm" disabled={busy !== null} onClick={() => void exportPack()}>
               <Download size={12} /> Export Pack

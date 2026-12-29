@@ -62,6 +62,8 @@ def _ensure_phase2_columns(target_engine: Engine) -> None:
                 conn.exec_driver_sql("ALTER TABLE channel_brains ADD COLUMN audio_profile_json TEXT DEFAULT '{}'")
             if "emotions_json" not in cb_cols:
                 conn.exec_driver_sql("ALTER TABLE channel_brains ADD COLUMN emotions_json TEXT DEFAULT '[]'")
+            if "props_library_json" not in cb_cols:
+                conn.exec_driver_sql("ALTER TABLE channel_brains ADD COLUMN props_library_json TEXT DEFAULT '[]'")
         proj_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(projects)").fetchall()}
         if proj_cols and "source_concept_key" not in proj_cols:
             conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN source_concept_key VARCHAR(220)")

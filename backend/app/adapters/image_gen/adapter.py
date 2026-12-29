@@ -9,12 +9,26 @@ Always pauses cleanly before clicking Generate so the human verifies credentials
 """
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 from typing import Any
 
 from app.adapters.base import AdapterResult
 from app.browser.health import SERVICES, inspect_page_state
 from app.browser.runtime import browser_runtime
+
+ADAPTERS_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_service_selectors(service_key: str) -> dict[str, Any]:
+    sel_file = ADAPTERS_ROOT / service_key / "selectors.json"
+    if sel_file.exists():
+        try:
+            return json.loads(sel_file.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+    return {}
 
 IMAGE_ENGINES: dict[str, dict[str, str]] = {
     "nano_banana_gemini": {
@@ -91,6 +105,7 @@ def prepare_image_engine_in_browser(
     prompt_text: str,
     account_key: str | None = None,
     reference_image_paths: list[str] | None = None,
+    auto_send: bool = False,
 ) -> AdapterResult:
     if engine_key not in IMAGE_ENGINES:
         raise ValueError(f"Unknown image engine '{engine_key}'. Allowed: {list(IMAGE_ENGINES)}")
@@ -98,110 +113,202 @@ def prepare_image_engine_in_browser(
     eng = IMAGE_ENGINES[engine_key]
     service_key = eng["service_key"]
     spec = SERVICES[service_key]
+    cfg = _load_service_selectors(service_key)
+    # Never auto-click Send/Generate on Google Flow (keeps credits manual per policy)
+    allow_auto_send = bool(auto_send and engine_key != "google_flow_image")
     # Enforce account site allowlist BEFORE opening Chromium
     account = browser_runtime.resolve_account(account_key=account_key, service_key=service_key)
 
+    def _find_inp(page: Any):
+        sels = list(cfg.get("input_selectors") or []) + [
+            "textarea[placeholder*='prompt']",
+            "textarea[placeholder*='Describe']",
+            "textarea[placeholder*='Create']",
+            "rich-textarea div[contenteditable='true']",
+            "div[contenteditable='true'][role='textbox']",
+            "div[contenteditable='true']",
+            "textarea",
+        ]
+        for sel in sels:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible(timeout=700):
+                    return loc
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
     def _execute() -> AdapterResult:
+        from app.adapters.web_chat_runner import _attach_reference_images, _wait_and_click_send
+
         browser_runtime._ensure_browser_thread(account)  # noqa: SLF001
         page = browser_runtime._find_or_open_page(eng["url"], service_key)  # noqa: SLF001
         page.bring_to_front()
-        time.sleep(2.2)
 
-        verdict = inspect_page_state(page, spec)
+        # 1. Wait patiently for hydration & verify page state (single reload fallback if blank/slow)
+        verdict = {"status": "UNKNOWN", "details": ""}
+        inp = None
+        load_deadline = time.time() + 30.0
+        reloaded_once = False
+        while time.time() < load_deadline:
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=4000)
+            except Exception:  # noqa: BLE001
+                pass
+            verdict = inspect_page_state(page, spec)
+            if verdict["status"] in ("LOGIN_REQUIRED", "CHALLENGE_DETECTED"):
+                shot_auth = browser_runtime._save_screenshot(page, account.account_key, f"{engine_key}_auth")  # noqa: SLF001
+                return AdapterResult(
+                    status="PAUSED_FOR_HUMAN",
+                    pause_reason=verdict["status"],
+                    message=f"Sign in to {eng['display_name']} manually in the open Chromium window first ({verdict['details']}).",
+                    external_url=page.url,
+                    screenshot_path=shot_auth,
+                    data={
+                        "engine_key": engine_key,
+                        "account_key": account.account_key,
+                        "prompt": prompt_text,
+                        "screenshots": {"loaded": shot_auth},
+                    },
+                )
+            if verdict["status"] == "AUTHENTICATED":
+                inp = _find_inp(page)
+                if inp is not None:
+                    break
+                if engine_key == "google_flow_image":
+                    for np_sel in ("button:has-text('New project')", "a:has-text('New project')", "button:has-text('Create with Flow')"):
+                        try:
+                            btn = page.locator(np_sel).first
+                            if btn.count() > 0 and btn.is_visible(timeout=1000):
+                                btn.click(timeout=3000)
+                                time.sleep(3.0)
+                                break
+                        except Exception:  # noqa: BLE001
+                            continue
+            if not reloaded_once and time.time() > (load_deadline - 15.0) and inp is None:
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=15000)
+                except Exception:  # noqa: BLE001
+                    pass
+                reloaded_once = True
+            time.sleep(1.0)
+
+        shot_loaded = browser_runtime._save_screenshot(page, account.account_key, f"{engine_key}_loaded")  # noqa: SLF001
+        screenshots: dict[str, str | None] = {"loaded": shot_loaded}
+
         if verdict["status"] != "AUTHENTICATED":
-            shot = browser_runtime._save_screenshot(page, account.account_key, engine_key)  # noqa: SLF001
             return AdapterResult(
                 status="PAUSED_FOR_HUMAN",
                 pause_reason=verdict["status"],
                 message=f"Sign in to {eng['display_name']} manually in the open Chromium window first ({verdict['details']}).",
                 external_url=page.url,
-                screenshot_path=shot,
-                data={"engine_key": engine_key, "account_key": account.account_key, "prompt": prompt_text},
+                screenshot_path=shot_loaded,
+                data={
+                    "engine_key": engine_key,
+                    "account_key": account.account_key,
+                    "prompt": prompt_text,
+                    "screenshots": screenshots,
+                },
             )
 
-        prompt_pasted = False
+        # 2. Attach approved reference image(s) (e.g. front_standing) via real web_chat_runner helper
         attached_files: list[str] = []
         if reference_image_paths:
-            from app.adapters.web_chat_runner import _attach_reference_files
+            attached_files = _attach_reference_images(page, cfg, reference_image_paths)
+            if attached_files:
+                time.sleep(1.8)
 
-            attached_files = _attach_reference_files(page, spec, reference_image_paths)
-        if prompt_text.strip():
-            # If Flow is on its home gallery with a "New project" button and no prompt box yet, click it cleanly
-            def _find_inp():
-                for sel in (
-                    "textarea[placeholder*='prompt']",
-                    "textarea[placeholder*='Describe']",
-                    "textarea[placeholder*='Create']",
-                    "rich-textarea div[contenteditable='true']",
-                    "div[contenteditable='true'][role='textbox']",
-                    "div[contenteditable='true']",
-                    "textarea",
-                ):
-                    try:
-                        loc = page.locator(sel).first
-                        if loc.count() > 0 and loc.is_visible(timeout=700):
-                            return loc
-                    except Exception:  # noqa: BLE001
-                        continue
-                return None
-
-            inp = _find_inp()
-            if inp is None and engine_key == "google_flow_image":
-                for np_sel in ("button:has-text('New project')", "a:has-text('New project')", "button:has-text('Create with Flow')"):
-                    try:
-                        btn = page.locator(np_sel).first
-                        if btn.count() > 0 and btn.is_visible(timeout=1200):
-                            btn.click(timeout=3000)
-                            time.sleep(3.5)
-                            break
-                    except Exception:  # noqa: BLE001
-                        continue
-
-            deadline = time.time() + 10.0
-            while inp is None and time.time() < deadline:
-                inp = _find_inp()
-                if inp is None:
-                    time.sleep(0.8)
-
-            if inp is not None:
+        # 3. Re-locate composer (upload preview can re-render DOM) & inject prompt cleanly
+        prompt_pasted = False
+        inp = _find_inp(page)
+        if inp is not None and prompt_text.strip():
+            try:
+                inp.click(timeout=2500)
+                time.sleep(0.25)
                 try:
-                    inp.click(timeout=2000)
-                    time.sleep(0.25)
-                    try:
-                        page.keyboard.press("Control+A")
-                        page.keyboard.press("Backspace")
-                    except Exception:  # noqa: BLE001
-                        pass
-                    page.keyboard.insert_text(prompt_text.strip())
-                    time.sleep(0.4)
+                    page.keyboard.press("Control+A")
+                    page.keyboard.press("Backspace")
+                except Exception:  # noqa: BLE001
+                    pass
+                page.keyboard.insert_text(prompt_text.strip())
+                time.sleep(0.5)
+                prompt_pasted = True
+            except Exception:  # noqa: BLE001
+                try:
+                    inp.fill(prompt_text.strip())
                     prompt_pasted = True
                 except Exception:  # noqa: BLE001
-                    try:
-                        inp.fill(prompt_text.strip())
-                        prompt_pasted = True
-                    except Exception:  # noqa: BLE001
-                        prompt_pasted = False
+                    prompt_pasted = False
 
-        shot = browser_runtime._save_screenshot(page, account.account_key, engine_key)  # noqa: SLF001
+        shot_ready = browser_runtime._save_screenshot(page, account.account_key, f"{engine_key}_ready")  # noqa: SLF001
+        screenshots["ready"] = shot_ready
+
+        # 4. Optionally click Send automatically (ChatGPT Images 0 cr emotions — waits for enabled Send after upload)
+        sent_ok = False
+        stopped_by_user = False
+        if allow_auto_send and prompt_pasted and inp is not None:
+            sent_ok, stopped_by_user = _wait_and_click_send(
+                page,
+                cfg,
+                inp,
+                prompt_text,
+                had_attachments=bool(attached_files),
+            )
+            time.sleep(1.2)
+            shot_sent = browser_runtime._save_screenshot(page, account.account_key, f"{engine_key}_sent")  # noqa: SLF001
+            screenshots["sent"] = shot_sent
+            final_shot = shot_sent
+        else:
+            final_shot = shot_ready
+
         browser_runtime._record_account_activity(account.account_key)  # noqa: SLF001
-        pasted_note = (
-            "Prompt pasted into input box — select Images mode (not Video) and click Generate when ready."
-            if prompt_pasted
-            else "Could not auto-paste into the prompt box — copy & paste it manually in the open tab."
-        )
+
+        if sent_ok:
+            return AdapterResult(
+                status="SUCCEEDED",
+                pause_reason="SENT_AWAITING_IMAGE",
+                message=(
+                    f"Opened {eng['display_name']} ({account.display_name}), verified page, "
+                    f"attached {len(attached_files)} ref image(s), injected prompt & clicked Send! "
+                    "Once ChatGPT finishes generating, download/upload the image back onto the card."
+                ),
+                external_url=page.url,
+                screenshot_path=final_shot,
+                data={
+                    "engine_key": engine_key,
+                    "account_key": account.account_key,
+                    "prompt": prompt_text,
+                    "prompt_pasted": True,
+                    "sent": True,
+                    "attached_files": attached_files,
+                    "screenshots": screenshots,
+                },
+            )
+
+        if stopped_by_user:
+            msg = f"Stopped by user after preparing {eng['display_name']} ({account.display_name})."
+        elif prompt_pasted and allow_auto_send:
+            msg = f"Opened {eng['display_name']} ({account.display_name}), attached {len(attached_files)} ref(s) & pasted prompt — Send button stayed disabled, click Send manually in Chromium."
+        elif prompt_pasted:
+            msg = f"Opened {eng['display_name']} ({account.display_name}), attached {len(attached_files)} ref(s) & pasted prompt — select Images mode (not Video) and click Generate when ready."
+        else:
+            msg = f"Opened {eng['display_name']} ({account.display_name}) but could not locate prompt box — copy & paste manually in the open tab."
+
         return AdapterResult(
             status="PAUSED_FOR_HUMAN",
             pause_reason="READY_TO_GENERATE",
-            message=f"Opened {eng['display_name']} ({account.display_name}). {pasted_note}",
+            message=msg,
             external_url=page.url,
-            screenshot_path=shot,
+            screenshot_path=final_shot,
             data={
                 "engine_key": engine_key,
                 "account_key": account.account_key,
                 "prompt": prompt_text,
                 "prompt_pasted": prompt_pasted,
+                "sent": False,
                 "attached_files": attached_files,
+                "screenshots": screenshots,
             },
         )
 
-    return browser_runtime._run(_execute, timeout=45.0)  # noqa: SLF001
+    return browser_runtime._run(_execute, timeout=110.0)  # noqa: SLF001

@@ -657,7 +657,16 @@ def scan_downloads_folder(
         if row.source_path
     }
 
-    with _watch_lock:
+    if not _watch_lock.acquire(blocking=False):
+        return {
+            "scanned": 0,
+            "imported": [],
+            "skipped_partial": 0,
+            "busy": True,
+            "folder_path": str(folder),
+            "enabled": True,
+        }
+    try:
         scanned = 0
         skipped_partial = 0
         imported: list[dict[str, Any]] = []
@@ -700,6 +709,8 @@ def scan_downloads_folder(
             "folder_path": str(folder),
             "enabled": True,
         }
+    finally:
+        _watch_lock.release()
 
 
 def retag_inbox_item(

@@ -170,6 +170,7 @@ def _valid_packet_dict(*, long_narration_scene1: bool = False, six_flow_scenes: 
     for _sc in scenes:
         _sc.setdefault("emotion_state", "frustration" if _sc["scene_number"] <= 2 else "relaxed_relief")
         _sc.setdefault("emotion_intensity", "moderate")
+        _sc.setdefault("props_in_scene", [])
     return {
         "concept": {
             "title": "Push-Up Shoulder Pain Fix (45° Elbow Path)",

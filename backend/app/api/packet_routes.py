@@ -119,6 +119,18 @@ def _serialize_packet(db: Session, pkt: ProductionPacket) -> dict[str, Any]:
             for c in (brain.emotions_json if isinstance(brain.emotions_json, list) else [])
             if isinstance(c, dict) and c.get("emotion_key")
         ],
+        "available_props": [
+            {
+                "prop_key": c["prop_key"],
+                "label": c["label"],
+                "category": c.get("category", "custom"),
+                "status": c.get("status", "PENDING"),
+                "is_active": bool(c.get("is_active", True)),
+                "has_image": bool(c.get("reference_image_asset_id")),
+            }
+            for c in (brain.props_library_json if isinstance(brain.props_library_json, list) else [])
+            if isinstance(c, dict) and c.get("prop_key") and c.get("is_active", True)
+        ],
         "status": pkt.status,
         "concept": reval["concept"],
         "full_script": reval["full_script"],

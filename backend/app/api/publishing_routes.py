@@ -642,7 +642,37 @@ def serve_thumbnail(project_id: int, db: Session = Depends(get_db)):
     resolved = (settings.data_dir / row.thumbnail_path).resolve()
     if settings.data_dir.resolve() not in resolved.parents or not resolved.exists():
         raise HTTPException(status_code=404, detail="Thumbnail missing on disk.")
-    return FileResponse(str(resolved))
+    return FileResponse(
+        str(resolved),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@router.delete("/projects/{project_id}/thumbnail")
+def delete_thumbnail(project_id: int, db: Session = Depends(get_db)):
+    """Remove the uploaded thumbnail file safely inside storage/ and reopen Gate 2."""
+    row = _get_or_create_pub(db, project_id)
+    old_path = row.thumbnail_path or ""
+    file_deleted = False
+    if old_path:
+        resolved = (settings.data_dir / old_path).resolve()
+        if settings.data_dir.resolve() in resolved.parents and resolved.exists():
+            resolved.unlink(missing_ok=True)
+            file_deleted = True
+    row.thumbnail_path = ""
+    from app.packet_service import reopen_gate_on_edit
+
+    reopen_gate_on_edit(db, project_id, gate="gate2", reason="Deleted uploaded thumbnail")
+    db.add(
+        AgentLog(
+            project_id=project_id,
+            level="INFO",
+            adapter="youtube_studio_browser_adapter",
+            message=f"Deleted thumbnail ({old_path or 'none'}, file_deleted={file_deleted}).",
+        )
+    )
+    db.commit()
+    return {"deleted": True, "file_deleted": file_deleted, **get_project_publishing(project_id, db)}
 
 
 @router.post("/projects/{project_id}/approve-seo")

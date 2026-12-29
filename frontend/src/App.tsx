@@ -1389,7 +1389,30 @@ export default function App() {
                       >
                         Save Downloads Config
                       </button>
+                      <button
+                        className="btn sm"
+                        title="Ignore older files in Downloads and only watch new files saved from now on"
+                        onClick={async () => {
+                          try {
+                            await apiSend("/api/flow/downloads-config", "PUT", {
+                              reset_watch_since: true,
+                            });
+                            notify("ok", "Watch timestamp reset to now — older Downloads files will be skipped.");
+                            await loadAll();
+                          } catch (err) {
+                            notify("error", err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      >
+                        Reset Watch Timestamp
+                      </button>
                     </div>
+                    {settings?.downloads_watch?.value?.watch_since_ts && (
+                      <div className="muted mono" style={{ fontSize: 11, marginTop: 6 }}>
+                        Watching files modified after:{" "}
+                        {new Date(Number(settings.downloads_watch.value.watch_since_ts) * 1000).toLocaleString()}
+                      </div>
+                    )}
                   </div>
                   <div className="panel">
                     <div className="panel-header"><h3>Execution Policy</h3></div>

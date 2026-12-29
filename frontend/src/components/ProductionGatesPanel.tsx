@@ -10,6 +10,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Wand2,
 } from "lucide-react";
 import { apiGet, apiSend, ProjectItem } from "../api";
@@ -542,6 +543,52 @@ export function Gate1PacketPanel({
                             </select>
                           </div>
                         )}
+                        {(pkt?.available_props || []).length > 0 && (
+                          <div style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 3, alignItems: "center" }}>
+                            <span className="muted" style={{ fontSize: 10 }}>Props:</span>
+                            <button
+                              type="button"
+                              className={`badge ${(sc.props_in_scene || []).length === 0 ? "ok" : ""}`}
+                              style={{ fontSize: 9.5, cursor: "pointer", border: "1px solid var(--border)" }}
+                              onClick={() => {
+                                const next = [...scenes];
+                                next[idx] = { ...sc, props_in_scene: [] };
+                                setPkt({ ...pkt, scenes: next });
+                              }}
+                              title="No prop (clean empty floor)"
+                            >
+                              None
+                            </button>
+                            {(pkt.available_props || []).map((pr: any) => {
+                              const selectedList: string[] = Array.isArray(sc.props_in_scene) ? sc.props_in_scene : [];
+                              const isOn = selectedList.includes(pr.prop_key);
+                              return (
+                                <button
+                                  type="button"
+                                  key={pr.prop_key}
+                                  className={`badge mono ${isOn ? "info" : ""}`}
+                                  style={{
+                                    fontSize: 9.5,
+                                    cursor: "pointer",
+                                    opacity: isOn ? 1 : 0.65,
+                                    border: isOn ? "1px solid var(--ice-blue)" : "1px solid var(--border)",
+                                  }}
+                                  title={pr.has_image ? pr.label : `${pr.label} (no ref image yet)`}
+                                  onClick={() => {
+                                    const nextList = isOn
+                                      ? selectedList.filter((k) => k !== pr.prop_key)
+                                      : [...selectedList, pr.prop_key];
+                                    const next = [...scenes];
+                                    next[idx] = { ...sc, props_in_scene: nextList };
+                                    setPkt({ ...pkt, scenes: next });
+                                  }}
+                                >
+                                  {pr.prop_key}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <input
@@ -808,11 +855,32 @@ export function Gate2ReviewPanel({
             </button>
           </div>
           {g2.has_thumbnail ? (
-            <img
-              src={`/api/publishing/projects/${project.id}/thumbnail?t=${encodeURIComponent(g2.thumbnail_path || "")}`}
-              alt="Thumbnail preview"
-              style={{ maxHeight: 200, borderRadius: "var(--r-sm)", border: "1px solid var(--steel)", objectFit: "contain", background: "#F4F3EE" }}
-            />
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
+              <img
+                src={`/api/publishing/projects/${project.id}/thumbnail?t=${encodeURIComponent(g2.thumbnail_path || "")}`}
+                alt="Thumbnail preview"
+                style={{ maxHeight: 200, borderRadius: "var(--r-sm)", border: "1px solid var(--steel)", objectFit: "contain", background: "#F4F3EE" }}
+              />
+              <button
+                className="btn danger sm"
+                disabled={busy !== null}
+                onClick={async () => {
+                  setBusy("del-thumb2");
+                  try {
+                    await apiSend(`/api/publishing/projects/${project.id}/thumbnail`, "DELETE");
+                    onNotice("info", "Deleted thumbnail image — upload a new one under Publishing.");
+                    await loadPacket();
+                    await onRefresh();
+                  } catch (err) {
+                    onNotice("error", err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+              >
+                <Trash2 size={12} /> {busy === "del-thumb2" ? "Deleting..." : "Delete Thumbnail"}
+              </button>
+            </div>
           ) : (
             <EmptyState message="No thumbnail uploaded/generated yet (use ChatGPT or Publishing thumbnail controls)." />
           )}

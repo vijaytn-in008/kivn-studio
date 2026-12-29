@@ -25,6 +25,7 @@ from app.brain_service import (
     normalize_audio_profile,
     normalize_editing_profile,
     normalize_emotions_list,
+    normalize_props_library,
     normalize_visual_kit,
     record_asset_usage,
 )
@@ -158,6 +159,7 @@ def _serialize_brain(db: Session, brain: ChannelBrain) -> dict[str, Any]:
         "editing_profile_json": normalize_editing_profile(brain.editing_profile_json, is_calkith=is_calkith),
         "audio_profile_json": normalize_audio_profile(brain.audio_profile_json, fallback_voice_kit=brain.voice_kit),
         "emotions": _serialize_emotions(db, brain, is_calkith=is_calkith),
+        "props_library": _serialize_props(db, brain, is_calkith=is_calkith),
         "readiness": readiness,
         "visual_kit_assets": visual_kit_assets,
         "ai_routing": _with_channel_yt_route(brain.ai_routing, channel),
@@ -1117,6 +1119,7 @@ def generate_emotion_in_chatgpt(channel_id: int, emotion_key: str, db: Session =
             prompt_text=card["generation_prompt"],
             account_key=acct_key,
             reference_image_paths=ref_paths or None,
+            auto_send=True,
         )
     except AccountAccessDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -1136,6 +1139,412 @@ def generate_emotion_in_chatgpt(channel_id: int, emotion_key: str, db: Session =
         "pause_reason": res.pause_reason,
         "message": res.message,
         "attached_refs": ref_paths,
+        "screenshot_path": res.screenshot_path,
+        "screenshots": (res.data or {}).get("screenshots") or {},
+        "sent": bool((res.data or {}).get("sent")),
+        "prompt": card["generation_prompt"],
+    }
+
+
+def _serialize_props(db: Session, brain: ChannelBrain, *, is_calkith: bool) -> list[dict[str, Any]]:
+    cards = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    asset_ids = [c["reference_image_asset_id"] for c in cards if c.get("reference_image_asset_id")]
+    assets_by_id: dict[int, Asset] = {}
+    if asset_ids:
+        for a in db.query(Asset).filter(Asset.id.in_(asset_ids), Asset.channel_id == brain.channel_id).all():
+            assets_by_id[a.id] = a
+    out: list[dict[str, Any]] = []
+    for c in cards:
+        aid = c.get("reference_image_asset_id")
+        asset = assets_by_id.get(aid) if aid else None
+        out.append(
+            {
+                **c,
+                "url": f"/api/visual/assets/{asset.id}/file" if (asset and asset.file_path) else None,
+                "asset_uid": asset.asset_uid if asset else None,
+                "asset_approval_status": asset.approval_status if asset else None,
+            }
+        )
+    return out
+
+
+class PropsSaveIn(BaseModel):
+    props: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PropCreateIn(BaseModel):
+    prop_key: str
+    label: str = ""
+    category: str = "custom"
+    when_to_use: str = ""
+    interaction_physics: str = ""
+    visual_description: str = ""
+    generation_prompt: str = ""
+    is_active: bool = True
+
+
+class PropUpdateIn(BaseModel):
+    label: str | None = None
+    category: str | None = None
+    when_to_use: str | None = None
+    interaction_physics: str | None = None
+    visual_description: str | None = None
+    generation_prompt: str | None = None
+    is_active: bool | None = None
+    status: str | None = None
+
+
+def _save_prop_image_bytes(
+    db: Session,
+    *,
+    channel_id: int,
+    channel: Channel | None,
+    prop_key: str,
+    label: str,
+    filename: str,
+    raw_bytes: bytes,
+) -> Asset:
+    if len(raw_bytes) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Prop image exceeds 20 MB limit.")
+    ext = Path(filename or "prop.png").suffix.lower() or ".png"
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(status_code=400, detail="Only .png, .jpg, .jpeg, or .webp images are supported.")
+    folder = settings.data_dir / "channels" / str(channel_id) / "props"
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.chmod(0o700)
+    except OSError:
+        pass
+    safe_pk = re.sub(r"[^a-z0-9_-]+", "_", prop_key) or "prop"
+    uid = f"ASSET-PROP-{uuid.uuid4().hex[:6].upper()}"
+    dest = folder / f"{uid}_{safe_pk}{ext}"
+    dest.write_bytes(raw_bytes)
+    try:
+        dest.chmod(0o600)
+    except OSError:
+        pass
+    asset = Asset(
+        channel_id=channel_id,
+        asset_uid=uid,
+        name=f"{(channel.name if channel else f'Channel {channel_id}')} — Prop: {label}",
+        asset_type="recurring_props",
+        description=f"Reusable prop reference ({prop_key})",
+        file_path=str(dest.relative_to(settings.data_dir)),
+        approval_status="PENDING_REVIEW",
+        reusable=True,
+    )
+    db.add(asset)
+    db.flush()
+    return asset
+
+
+@router.get("/channels/{channel_id}/props")
+def list_channel_props(channel_id: int, db: Session = Depends(get_db)):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    return {"props_library": _serialize_props(db, brain, is_calkith=is_calkith)}
+
+
+@router.put("/channels/{channel_id}/props")
+def save_channel_props(channel_id: int, payload: PropsSaveIn, db: Session = Depends(get_db)):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    existing_by_key = {
+        str(c.get("prop_key") or "").lower(): c
+        for c in (brain.props_library_json if isinstance(brain.props_library_json, list) else [])
+        if isinstance(c, dict)
+    }
+    merged: list[dict[str, Any]] = []
+    for item in payload.props:
+        if not isinstance(item, dict):
+            continue
+        k = re.sub(r"[^a-z0-9_]+", "_", str(item.get("prop_key") or "").strip().lower()).strip("_")
+        prev = existing_by_key.get(k) or {}
+        merged.append(
+            {
+                **prev,
+                **item,
+                "reference_image_asset_id": item.get("reference_image_asset_id", prev.get("reference_image_asset_id")),
+            }
+        )
+    brain.props_library_json = normalize_props_library(merged, is_calkith=False)
+    db.add(AgentLog(level="INFO", adapter="channel_brain", message=f"Saved {len(brain.props_library_json)} prop card(s) for channel #{channel_id}."))
+    db.commit()
+    db.refresh(brain)
+    return {"props_library": _serialize_props(db, brain, is_calkith=is_calkith)}
+
+
+@router.post("/channels/{channel_id}/props", status_code=201)
+def create_channel_prop(channel_id: int, payload: PropCreateIn, db: Session = Depends(get_db)):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    key = re.sub(r"[^a-z0-9_]+", "_", payload.prop_key.strip().lower()).strip("_")
+    if not key:
+        raise HTTPException(status_code=400, detail="prop_key is required.")
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    if any(c["prop_key"] == key for c in current):
+        raise HTTPException(status_code=409, detail=f"Prop '{key}' already exists for this channel.")
+    label = payload.label.strip() or key.replace("_", " ").title()
+    current.append(
+        {
+            "prop_key": key,
+            "label": label,
+            "category": payload.category.strip().lower() or "custom",
+            "when_to_use": payload.when_to_use.strip(),
+            "interaction_physics": payload.interaction_physics.strip(),
+            "visual_description": payload.visual_description.strip(),
+            "generation_prompt": payload.generation_prompt.strip()
+            or f"Create a clean monochrome graphite-and-charcoal sketch prop reference illustration for '{label}' on warm off-white sketchbook paper (zero color, zero human figures). Details: {payload.visual_description.strip()} Grounding: {payload.interaction_physics.strip()} No text or watermarks.",
+            "reference_image_asset_id": None,
+            "status": "PENDING",
+            "is_active": bool(payload.is_active),
+        }
+    )
+    brain.props_library_json = [dict(x) for x in normalize_props_library(current, is_calkith=False)]
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(brain, "props_library_json")
+    db.commit()
+    db.refresh(brain)
+    return {"props_library": _serialize_props(db, brain, is_calkith=is_calkith)}
+
+
+@router.put("/channels/{channel_id}/props/{prop_key}")
+def update_channel_prop(channel_id: int, prop_key: str, payload: PropUpdateIn, db: Session = Depends(get_db)):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    pk = prop_key.strip().lower()
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    card = next((c for c in current if c["prop_key"] == pk), None)
+    if not card:
+        raise HTTPException(status_code=404, detail=f"Prop '{prop_key}' not found.")
+    for fld in ("label", "category", "when_to_use", "interaction_physics", "visual_description", "generation_prompt"):
+        val = getattr(payload, fld)
+        if val is not None:
+            card[fld] = val.strip()
+    if payload.is_active is not None:
+        card["is_active"] = bool(payload.is_active)
+    if payload.status is not None and payload.status.strip().upper() in ("PENDING", "APPROVED"):
+        card["status"] = payload.status.strip().upper()
+    brain.props_library_json = [dict(x) for x in normalize_props_library(current, is_calkith=False)]
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(brain, "props_library_json")
+    db.commit()
+    db.refresh(brain)
+    return {"props_library": _serialize_props(db, brain, is_calkith=is_calkith)}
+
+
+@router.delete("/channels/{channel_id}/props/{prop_key}")
+def delete_channel_prop(channel_id: int, prop_key: str, db: Session = Depends(get_db)):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    pk = prop_key.strip().lower()
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    kept = [c for c in current if c["prop_key"] != pk]
+    if len(kept) == len(current):
+        raise HTTPException(status_code=404, detail=f"Prop '{prop_key}' not found.")
+    brain.props_library_json = kept
+    db.commit()
+    db.refresh(brain)
+    return {"deleted": pk, "props_library": _serialize_props(db, brain, is_calkith=is_calkith)}
+
+
+@router.post("/channels/{channel_id}/props/{prop_key}/upload")
+async def upload_prop_image(
+    channel_id: int,
+    prop_key: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    pk = prop_key.strip().lower()
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    card = next((c for c in current if c["prop_key"] == pk), None)
+    if not card:
+        raise HTTPException(status_code=404, detail=f"Prop '{prop_key}' not found.")
+    raw_bytes = await file.read()
+    asset = _save_prop_image_bytes(
+        db,
+        channel_id=channel_id,
+        channel=channel,
+        prop_key=pk,
+        label=card["label"],
+        filename=file.filename or "prop.png",
+        raw_bytes=raw_bytes,
+    )
+    card["reference_image_asset_id"] = asset.id
+    card["status"] = "PENDING"
+    brain.props_library_json = [dict(x) for x in current]
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(brain, "props_library_json")
+    db.add(AgentLog(level="INFO", adapter="channel_brain", message=f"Uploaded prop image {asset.asset_uid} ({pk}) for channel #{channel_id}."))
+    db.commit()
+    db.refresh(brain)
+    return {"props_library": _serialize_props(db, brain, is_calkith=is_calkith), "asset_id": asset.id, "url": f"/api/visual/assets/{asset.id}/file"}
+
+
+@router.post("/channels/{channel_id}/props/batch-upload")
+async def batch_upload_prop_images(
+    channel_id: int,
+    files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+):
+    """Upload multiple prop images at once — matches existing prop_key by stem or creates new prop cards."""
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    by_key = {c["prop_key"]: c for c in current}
+    created_keys: list[str] = []
+    updated_keys: list[str] = []
+
+    for f in files:
+        stem = Path(f.filename or "prop.png").stem
+        pk = re.sub(r"[^a-z0-9_]+", "_", stem.strip().lower()).strip("_") or f"prop_{uuid.uuid4().hex[:5]}"
+        raw_bytes = await f.read()
+        card = by_key.get(pk)
+        if not card:
+            label = re.sub(r"[_-]+", " ", stem).strip().title()[:80] or pk.replace("_", " ").title()
+            card = {
+                "prop_key": pk,
+                "label": label,
+                "category": "custom",
+                "when_to_use": "",
+                "interaction_physics": "Stays solidly grounded on the floor line with natural contact shadow, zero floating.",
+                "visual_description": f"Monochrome charcoal sketch reference of {label}.",
+                "generation_prompt": f"Create a clean monochrome graphite-and-charcoal sketch prop reference illustration for '{label}' on warm off-white sketchbook paper (zero color, zero human figures). No text or watermarks.",
+                "reference_image_asset_id": None,
+                "status": "PENDING",
+                "is_active": True,
+            }
+            current.append(card)
+            by_key[pk] = card
+            created_keys.append(pk)
+        else:
+            updated_keys.append(pk)
+        asset = _save_prop_image_bytes(
+            db,
+            channel_id=channel_id,
+            channel=channel,
+            prop_key=pk,
+            label=card["label"],
+            filename=f.filename or "prop.png",
+            raw_bytes=raw_bytes,
+        )
+        card["reference_image_asset_id"] = asset.id
+        card["status"] = "PENDING"
+
+    brain.props_library_json = normalize_props_library(current, is_calkith=False)
+    db.add(
+        AgentLog(
+            level="INFO",
+            adapter="channel_brain",
+            message=f"Batch uploaded {len(files)} prop image(s) for channel #{channel_id} (created={len(created_keys)}, updated={len(updated_keys)}).",
+        )
+    )
+    db.commit()
+    db.refresh(brain)
+    return {
+        "created_keys": created_keys,
+        "updated_keys": updated_keys,
+        "props_library": _serialize_props(db, brain, is_calkith=is_calkith),
+    }
+
+
+@router.post("/channels/{channel_id}/props/{prop_key}/approve")
+def approve_channel_prop(channel_id: int, prop_key: str, db: Session = Depends(get_db)):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    pk = prop_key.strip().lower()
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    card = next((c for c in current if c["prop_key"] == pk), None)
+    if not card:
+        raise HTTPException(status_code=404, detail=f"Prop '{prop_key}' not found.")
+    card["status"] = "APPROVED"
+    if card.get("reference_image_asset_id"):
+        asset = db.query(Asset).filter_by(id=int(card["reference_image_asset_id"]), channel_id=channel_id).first()
+        if asset:
+            asset.approval_status = "APPROVED"
+    brain.props_library_json = [dict(x) for x in current]
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(brain, "props_library_json")
+    db.commit()
+    db.refresh(brain)
+    return {"props_library": _serialize_props(db, brain, is_calkith=is_calkith)}
+
+
+@router.delete("/channels/{channel_id}/props/{prop_key}/image")
+def delete_prop_image(channel_id: int, prop_key: str, db: Session = Depends(get_db)):
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    pk = prop_key.strip().lower()
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    card = next((c for c in current if c["prop_key"] == pk), None)
+    if not card:
+        raise HTTPException(status_code=404, detail=f"Prop '{prop_key}' not found.")
+    aid = card.get("reference_image_asset_id")
+    if aid:
+        asset = db.query(Asset).filter_by(id=int(aid), channel_id=channel_id).first()
+        if asset:
+            if asset.file_path:
+                resolved = (settings.data_dir / asset.file_path).resolve()
+                if settings.data_dir.resolve() in resolved.parents and resolved.exists():
+                    resolved.unlink(missing_ok=True)
+            db.delete(asset)
+    card["reference_image_asset_id"] = None
+    card["status"] = "PENDING"
+    brain.props_library_json = [dict(x) for x in current]
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(brain, "props_library_json")
+    db.commit()
+    db.refresh(brain)
+    return {"props_library": _serialize_props(db, brain, is_calkith=is_calkith)}
+
+
+@router.post("/channels/{channel_id}/props/{prop_key}/generate")
+def generate_prop_in_chatgpt(channel_id: int, prop_key: str, db: Session = Depends(get_db)):
+    """Route standalone prop reference generation to ChatGPT Images (0 cr, auto_send=True)."""
+    from app.adapters.image_gen.adapter import prepare_image_engine_in_browser
+    from app.browser.runtime import AccountAccessDenied
+
+    brain = get_or_seed_channel_brain(db, channel_id)
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    is_calkith = bool(channel and "calkith" in (channel.name or "").lower())
+    pk = prop_key.strip().lower()
+    current = normalize_props_library(brain.props_library_json, is_calkith=is_calkith)
+    card = next((c for c in current if c["prop_key"] == pk), None)
+    if not card:
+        raise HTTPException(status_code=404, detail=f"Prop '{prop_key}' not found.")
+    thumb_route = normalize_ai_routing(brain.ai_routing).get("thumbnail", {})
+    acct_key = str(thumb_route.get("primary_account") or "").strip() or None
+    try:
+        res = prepare_image_engine_in_browser(
+            engine_key="chatgpt_image",
+            prompt_text=card["generation_prompt"],
+            account_key=acct_key,
+            auto_send=True,
+        )
+    except AccountAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    db.add(AgentLog(level="INFO", adapter="prop_gen_chatgpt", message=f"Prop '{pk}' sent to ChatGPT Images (0 cr, sent={bool((res.data or {}).get('sent'))})."))
+    db.commit()
+    return {
+        "status": res.status,
+        "pause_reason": res.pause_reason,
+        "message": res.message,
+        "screenshot_path": res.screenshot_path,
+        "screenshots": (res.data or {}).get("screenshots") or {},
+        "sent": bool((res.data or {}).get("sent")),
         "prompt": card["generation_prompt"],
     }
 
