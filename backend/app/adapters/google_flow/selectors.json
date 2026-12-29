@@ -1,0 +1,21 @@
+{
+  "service_key": "google_flow",
+  "url": "https://flow.google.com/",
+  "new_project_selectors": [
+    "button:has-text('New project')",
+    "a:has-text('New project')"
+  ],
+  "input_selectors": [
+    "textarea[placeholder*='prompt']",
+    "textarea",
+    "div[contenteditable='true']"
+  ],
+  "submit_selectors": [
+    "button[aria-label*='Generate']",
+    "button:has-text('Generate')",
+    "button:has-text('Create')"
+  ],
+  "upload_selectors": [
+    "input[type='file']"
+  ]
+}

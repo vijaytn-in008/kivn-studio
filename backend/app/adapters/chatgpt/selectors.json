@@ -1,0 +1,38 @@
+{
+  "service_key": "chatgpt",
+  "url": "https://chatgpt.com",
+  "input_selectors": [
+    "div#prompt-textarea[contenteditable='true']",
+    "#prompt-textarea.ProseMirror",
+    "#prompt-textarea",
+    "div.ProseMirror[contenteditable='true']",
+    "div[contenteditable='true'][role='textbox']",
+    "textarea#prompt-textarea",
+    "form div[contenteditable='true']"
+  ],
+  "send_selectors": [
+    "button[data-testid='send-button']:not([disabled])",
+    "button[data-testid='send-button']",
+    "button[aria-label='Send prompt']:not([disabled])",
+    "button[aria-label*='Send']:not([disabled])",
+    "button[aria-label='Send prompt']"
+  ],
+  "response_selectors": [
+    "[data-message-author-role='assistant'] pre code",
+    "[data-message-author-role='assistant'] .markdown",
+    "[data-message-author-role='assistant']",
+    "[data-turn='assistant'] pre code",
+    "[data-turn='assistant'] .markdown",
+    "[data-turn='assistant']",
+    "[data-testid^='conversation-turn-'] .markdown",
+    "[data-testid^='conversation-turn-'] .whitespace-pre-wrap",
+    "[data-testid^='conversation-turn-']",
+    "main [class*='markdown']",
+    "main article"
+  ],
+  "generating_selectors": [
+    "button[data-testid='stop-button']",
+    "button[aria-label*='Stop']",
+    "button[aria-label*='stop']"
+  ]
+}

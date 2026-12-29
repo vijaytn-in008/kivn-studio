@@ -1,0 +1,793 @@
+"""Prompt 4 — Google Flow Production Queue & Verified Clip Import API."""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.adapters.google_flow.adapter import submit_scene_prompt, verify_video_clip
+from app.browser.runtime import AccountAccessDenied, browser_runtime
+from app.config import settings
+from app.db import get_db
+from app.inbox_service import (
+    get_active_flow_target,
+    get_downloads_watch_config,
+    recompute_scene_and_project_status,
+    retag_inbox_item,
+    scan_downloads_folder,
+    set_active_flow_target,
+    set_downloads_watch_config,
+)
+from app.models import AgentLog, AgentTask, Asset, GeneratedClip, InboxItem, Project, Scene
+
+router = APIRouter(prefix="/api/flow", tags=["flow"])
+
+ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv"}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _safe_filename(name: str) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(name or "clip.mp4").name).strip("_")
+    return stem[:100] or "clip.mp4"
+
+
+def _project_clips_dir(project_id: int) -> Path:
+    folder = settings.data_dir / "projects" / str(project_id) / "flow_clips"
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder.chmod(0o700)
+    except OSError:
+        pass
+    return folder
+
+
+EXCLUDED_QA_TAGS = {"FAILED", "WRONG_CLIP", "REJECTED", "NEEDS_REDO"}
+
+
+def _estimate_speech_stats(scene: Scene) -> dict[str, object]:
+    """Estimate natural coaching narration duration vs. scene clip seconds."""
+    text = (scene.narration_segment or "").strip()
+    words = len(re.findall(r"\S+", text))
+    # Unhurried neutral English coaching speed ~2.3 words/sec + 0.4s breath cushion
+    est_sec = round((words / 2.3) + (0.4 if words else 0.0), 1)
+    target_sec = float(scene.duration_sec or 5.0)
+    fits = est_sec <= (target_sec + 0.4)
+    # Google Flow supports ~4s/5s or ~8s generation windows
+    recommended_flow_sec = 8 if max(target_sec, est_sec) > 5.0 else 4
+    fit_note = (
+        f"Narration (~{est_sec}s, {words} words) exceeds {target_sec:g}s clip — trim line, bump seconds/8s Flow clip, or replace audio cleanly with Kokoro in Editing."
+        if text and not fits
+        else ""
+    )
+    return {
+        "word_count": words,
+        "estimated_speech_sec": est_sec,
+        "speech_fits_scene": fits,
+        "recommended_flow_sec": recommended_flow_sec,
+        "fit_note": fit_note,
+    }
+
+
+def _build_full_flow_prompt(
+    scene: Scene,
+    *,
+    video_format: str = "short",
+    timing_data: dict[str, Any] | None = None,
+    emotion_cues: str = "",
+) -> str:
+    """Single source of truth for complete copy/paste & Prepare-in-Flow scene prompt.
+
+    When Kokoro Audio-First (`timing.json`) drives timing, ALL spoken dialogue / voice cues
+    are stripped and Flow is instructed to produce silent animation only.
+    """
+    base_visual = (scene.flow_prompt or scene.subject or "").strip()
+    if not base_visual:
+        return ""
+    import re as _re
+    silent_mode = timing_data is not None
+    if silent_mode:
+        # Strip any inline dialogue or vocal lines when Kokoro narrates
+        base_visual = _re.sub(r"(?im)^.*(?:spoken dialogue|voice\s*&\s*vocals|voiceover).*$", "", base_visual).strip()
+
+    stats = _estimate_speech_stats(scene)
+    aspect = "16:9 widescreen" if video_format == "long" else "9:16 vertical"
+    target_sec = float(scene.duration_sec or 5.0)
+    if timing_data:
+        t_sc = next((x for x in (timing_data.get("scenes") or []) if int(x.get("scene_number") or 0) == scene.scene_number), None)
+        if t_sc and t_sc.get("duration_ms"):
+            target_sec = round(float(t_sc["duration_ms"]) / 1000.0, 2)
+    rec_flow = 8 if target_sec > 5.0 else 4
+
+    parts = [base_visual]
+    parts.append(
+        f"Duration & Framing: {target_sec:g}s {aspect} clip (Flow setting: {rec_flow if silent_mode else stats['recommended_flow_sec']}s)."
+    )
+    lighting_cue = (
+        (scene.lighting or "").strip()
+        or "Flat shadowless warm paper studio (#F4F3EE), monochrome pencil sketch lines (#8E908B/#191B18)."
+    )
+    if lighting_cue.lower() not in base_visual.lower():
+        parts.append(f"Lighting: {lighting_cue}")
+
+    if (emotion_cues or "").strip():
+        parts.append(f"Character Expression & Body Language: {emotion_cues.strip()}")
+
+    if silent_mode:
+        parts.append(
+            "Audio Rule (Kokoro Audio-First Drives Timing): completely silent animation, no speech, no lip movement, no spoken dialogue or background music."
+        )
+    else:
+        narration = (scene.narration_segment or "").strip()
+        if narration:
+            voice_cue = (
+                "Warm, calm, patient English coaching voiceover, clear neutral pronunciation, steady pacing to finish cleanly "
+                f"within {target_sec:g}s, no hype or shouting, clean studio microphone sound, no loud music."
+            )
+            parts.append(f"Voice & Vocals: {voice_cue}")
+            parts.append(f'Spoken dialogue: "{narration}"')
+        else:
+            parts.append("Audio: Natural quiet room ambience, no spoken dialogue or background music.")
+
+    if (scene.negative_prompt or "").strip():
+        parts.append(f"Avoid: {scene.negative_prompt.strip()}")
+    return "\n".join(parts)
+
+
+class SubmitSceneIn(BaseModel):
+    account_key: str | None = None
+
+
+class SceneTimingEditIn(BaseModel):
+    duration_sec: float | None = None
+    narration_segment: str | None = None
+
+
+class UpdateClipIn(BaseModel):
+    scene_id: int | None = None
+    source_adapter: str | None = None
+    qa_status: str | None = None
+
+
+def _is_clip_usable(clip: GeneratedClip) -> bool:
+    return bool(clip.verified) and (clip.qa_status or "").upper() not in EXCLUDED_QA_TAGS
+
+
+def _recompute_scene_and_project_status(db: Session, project_id: int, scene_ids: set[int]) -> dict[int, str]:
+    """Delegate status & timing recomputation to shared inbox_service helper."""
+    return recompute_scene_and_project_status(db, project_id, scene_ids)
+
+
+@router.get("/projects/{project_id}/queue")
+def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    scenes = db.query(Scene).filter_by(project_id=project_id).order_by(Scene.scene_number.asc()).all()
+    clips = db.query(GeneratedClip).filter_by(project_id=project_id).order_by(GeneratedClip.id.asc()).all()
+    clips_by_scene: dict[int, list[dict]] = {}
+    for c in clips:
+        if c.scene_id is not None:
+            clips_by_scene.setdefault(c.scene_id, []).append(
+                {
+                    "id": c.id,
+                    "scene_id": c.scene_id,
+                    "file_path": c.file_path,
+                    "file_name": Path(c.file_path).name if c.file_path else "",
+                    "source_adapter": c.source_adapter,
+                    "duration_sec": c.duration_sec,
+                    "width": c.width,
+                    "height": c.height,
+                    "verified": c.verified,
+                    "qa_status": c.qa_status,
+                    "created_at": c.created_at.isoformat() if c.created_at else None,
+                }
+            )
+
+    all_assets = db.query(Asset).filter(Asset.channel_id == project.channel_id).all()
+    asset_map = {a.asset_uid: a for a in all_assets}
+
+    items = []
+    for sc in scenes:
+        refs = []
+        for uid in sc.reference_asset_ids or []:
+            a = asset_map.get(uid)
+            if a:
+                abs_path = (settings.data_dir / a.file_path).resolve() if a.file_path else None
+                refs.append(
+                    {
+                        "asset_id": a.id,
+                        "asset_uid": a.asset_uid,
+                        "name": a.name,
+                        "file_path": a.file_path,
+                        "absolute_path": str(abs_path) if abs_path else "",
+                        "folder_path": str(abs_path.parent) if abs_path else "",
+                        "approval_status": a.approval_status,
+                    }
+                )
+        if not refs:
+            from app.models import ProductionPacket
+            from app.packet_service import resolve_matched_sketch_layout_refs
+
+            pkt = db.query(ProductionPacket).filter_by(project_id=project.id).first()
+            layout_hint = ""
+            if pkt:
+                m_sc = next((s for s in (pkt.scenes_json or []) if int(s.get("scene_number") or 0) == sc.scene_number), None)
+                if m_sc:
+                    layout_hint = str(m_sc.get("character_layout_ref") or "")
+            for r in resolve_matched_sketch_layout_refs(db, project.channel_id, layout_hint or sc.camera_angle or "")[:1]:
+                refs.append(
+                    {
+                        "asset_id": r["id"],
+                        "asset_uid": r["asset_uid"],
+                        "name": r["name"],
+                        "file_path": r["file_path"],
+                        "absolute_path": r["abs_path"],
+                        "folder_path": str(Path(r["abs_path"]).parent),
+                        "approval_status": "APPROVED",
+                    }
+                )
+        from app.audio_first_service import load_project_timing_json
+        from app.brain_service import format_emotion_flow_cues, get_or_seed_channel_brain
+        from app.models import ProductionPacket as _PKT
+        timing_data = load_project_timing_json(project.id)
+        _pkt = db.query(_PKT).filter_by(project_id=project.id).first()
+        _msc = next((s for s in (_pkt.scenes_json or []) if int(s.get("scene_number") or 0) == sc.scene_number), None) if _pkt else None
+        _em_k = str((_msc or {}).get("emotion_state") or "").strip()
+        _em_i = str((_msc or {}).get("emotion_intensity") or "moderate").strip()
+        _brain = get_or_seed_channel_brain(db, project.channel_id)
+        _em_cues = format_emotion_flow_cues(_brain, _em_k, _em_i) if _em_k else ""
+        stats = _estimate_speech_stats(sc)
+        full_prompt = _build_full_flow_prompt(sc, video_format=project.format, timing_data=timing_data, emotion_cues=_em_cues)
+        items.append(
+            {
+                "scene_id": sc.id,
+                "scene_number": sc.scene_number,
+                "duration_sec": sc.duration_sec,
+                "narration_segment": sc.narration_segment,
+                "subject": sc.subject,
+                "flow_prompt": sc.flow_prompt,
+                "full_prompt": full_prompt,
+                "negative_prompt": sc.negative_prompt,
+                "word_count": stats["word_count"],
+                "estimated_speech_sec": stats["estimated_speech_sec"],
+                "speech_fits_scene": stats["speech_fits_scene"],
+                "recommended_flow_sec": stats["recommended_flow_sec"],
+                "fit_note": stats["fit_note"],
+                "references": refs,
+                "status": sc.status,
+                "clips": clips_by_scene.get(sc.id, []),
+                "verified_clip_count": sum(
+                    1
+                    for c in clips_by_scene.get(sc.id, [])
+                    if c["verified"] and (c["qa_status"] or "").upper() not in EXCLUDED_QA_TAGS
+                ),
+            }
+        )
+
+    verified_scenes = sum(1 for it in items if it["verified_clip_count"] > 0)
+    inbox_rows = (
+        db.query(InboxItem)
+        .filter_by(project_id=project.id)
+        .order_by(InboxItem.id.desc())
+        .limit(30)
+        .all()
+    )
+    active_target = get_active_flow_target(db)
+    dl_cfg = get_downloads_watch_config(db)
+    return {
+        "project_id": project.id,
+        "project_stage": project.stage,
+        "total_scenes": len(items),
+        "verified_scenes": verified_scenes,
+        "all_verified": len(items) > 0 and verified_scenes == len(items),
+        "active_target": active_target,
+        "downloads_watch": dl_cfg,
+        "scenes": items,
+        "inbox_items": [
+            {
+                "id": it.id,
+                "scene_id": it.scene_id,
+                "media_kind": it.media_kind,
+                "source": it.source,
+                "inbox_path": it.inbox_path,
+                "absolute_path": str((settings.data_dir / it.inbox_path).resolve()) if it.inbox_path else "",
+                "folder_path": str((settings.data_dir / it.inbox_path).resolve().parent) if it.inbox_path else "",
+                "file_name": Path(it.inbox_path).name if it.inbox_path else "",
+                "mime_or_ext": it.mime_or_ext,
+                "attached_clip_id": it.attached_clip_id,
+                "attached_asset_id": it.attached_asset_id,
+                "status": it.status,
+                "details": it.details or {},
+                "created_at": it.created_at.isoformat() if it.created_at else None,
+            }
+            for it in inbox_rows
+        ],
+    }
+
+
+@router.post("/projects/{project_id}/export-pack")
+def export_manual_flow_pack(project_id: int, db: Session = Depends(get_db)):
+    data = get_project_flow_queue(project_id, db)
+    folder = _project_clips_dir(project_id)
+    md_path = folder / "flow_manual_pack.md"
+    json_path = folder / "flow_manual_pack.json"
+
+    lines = [
+        f"# Google Flow Manual Production Pack — Project #{project_id}\n",
+        "- Open `https://flow.google.com/` inside your allowed `video_generator` Chromium profile.",
+        "- Generate scenes sequentially (1 at a time on 8 GB RAM).",
+        "- Download each clip and upload it back into Kivn Studio so `ffprobe` verifies it.\n",
+    ]
+    for sc in data["scenes"]:
+        refs = ", ".join(f"{r['asset_uid']} ({r['file_path']})" for r in sc["references"]) or "none"
+        lines.append(
+            f"## Scene {sc['scene_number']} ({sc['duration_sec']}s • recommended Flow clip: {sc.get('recommended_flow_sec', 4)}s) — [{sc['status']}]\n"
+            f"- **Narration ({sc.get('estimated_speech_sec', 0)}s est.):** {sc['narration_segment']}\n"
+            f"- **References:** {refs}\n"
+            f"- **Copy-Ready Full Flow Prompt:**\n```\n{sc.get('full_prompt') or sc['flow_prompt'] or sc['subject']}\n```\n"
+            f"- **Negative Instructions:** {sc['negative_prompt'] or 'none'}\n"
+        )
+    md_path.write_text("\n".join(lines), encoding="utf-8")
+    json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return {
+        "md_path": str(md_path.relative_to(settings.data_dir)),
+        "json_path": str(json_path.relative_to(settings.data_dir)),
+    }
+
+
+@router.post("/scenes/{scene_id}/prepare-in-flow")
+def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = Depends(get_db)):
+    scene = db.query(Scene).filter_by(id=scene_id).first()
+    if not scene:
+        raise HTTPException(status_code=404, detail="Scene not found.")
+    project = db.query(Project).filter_by(id=scene.project_id).first()
+    from app.audio_first_service import load_project_timing_json
+    from app.brain_service import format_emotion_flow_cues, get_or_seed_channel_brain
+    from app.models import ProductionPacket
+    from app.packet_service import resolve_emotion_ref_path, resolve_matched_sketch_layout_refs
+
+    timing_data = load_project_timing_json(scene.project_id)
+    pkt = db.query(ProductionPacket).filter_by(project_id=project.id).first() if project else None
+    matched_sc = (
+        next((s for s in (pkt.scenes_json or []) if int(s.get("scene_number") or 0) == scene.scene_number), None)
+        if pkt
+        else None
+    )
+    brain = get_or_seed_channel_brain(db, project.channel_id) if project else None
+    em_key = str((matched_sc or {}).get("emotion_state") or "").strip()
+    em_int = str((matched_sc or {}).get("emotion_intensity") or "moderate").strip()
+    em_cues = format_emotion_flow_cues(brain, em_key, em_int) if (brain and em_key) else ""
+
+    prompt_text = _build_full_flow_prompt(
+        scene,
+        video_format=project.format if project else "short",
+        timing_data=timing_data,
+        emotion_cues=em_cues,
+    )
+    if not prompt_text:
+        raise HTTPException(status_code=400, detail="Scene has no Flow prompt yet. Complete Visual Direction first.")
+
+    # Track this scene as the active Playwright & Downloads capture target
+    set_active_flow_target(db, scene.project_id, scene.id)
+
+    # Resolve ONLY this scene's matched approved @Calkith_Sketch layout ref (+ approved emotion portrait if set)
+    ref_paths: list[str] = []
+    if scene.reference_asset_ids and project:
+        assets = db.query(Asset).filter(
+            Asset.channel_id == project.channel_id,
+            Asset.asset_uid.in_(scene.reference_asset_ids),
+            Asset.approval_status == "APPROVED",
+        ).all()
+        for a in assets:
+            candidate = (settings.data_dir / a.file_path).resolve()
+            if candidate.exists() and candidate.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                ref_paths.append(str(candidate))
+    elif project:
+        layout_hint = str((matched_sc or {}).get("character_layout_ref") or "")
+        refs = resolve_matched_sketch_layout_refs(db, project.channel_id, layout_hint or scene.camera_angle or "")
+        if refs:
+            ref_paths.append(refs[0]["abs_path"])
+
+    if project and em_key:
+        em_ref = resolve_emotion_ref_path(db, project.channel_id, em_key)
+        if em_ref and em_ref not in ref_paths:
+            ref_paths.append(em_ref)
+
+    routed_account_key = (payload.account_key or "").strip() or None
+    if not routed_account_key and project:
+        from app.brain_service import get_or_seed_channel_brain, normalize_ai_routing
+
+        brain = get_or_seed_channel_brain(db, project.channel_id)
+        video_route = normalize_ai_routing(brain.ai_routing).get("video", {})
+        routed_account_key = str(video_route.get("primary_account") or "").strip() or None
+
+    try:
+        res = submit_scene_prompt(
+            prompt_text=prompt_text,
+            reference_files=ref_paths,
+            reference_image_paths=ref_paths,
+            account_key=routed_account_key,
+        )
+    except AccountAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    scene.status = "FLOW_PREPARED" if res.pause_reason == "READY_TO_GENERATE" else scene.status
+    db.add(
+        AgentTask(
+            project_id=scene.project_id,
+            agent_role="Google Flow Production Agent",
+            adapter="google_flow_browser_adapter",
+            task_type=f"flow_scene_{scene.scene_number}",
+            idempotency_key=f"flow:{scene.id}:{_utcnow().strftime('%Y%m%d%H%M%S%f')}",
+            status=res.status,
+            pause_reason=res.pause_reason,
+            external_url=res.external_url,
+            screenshot_path=res.screenshot_path,
+            error_message=None if res.status == "SUCCEEDED" else res.message,
+            result=res.data,
+        )
+    )
+    db.add(
+        AgentLog(
+            project_id=scene.project_id,
+            level="INFO" if res.pause_reason == "READY_TO_GENERATE" else "WARNING",
+            adapter="google_flow_browser_adapter",
+            message=f"Scene #{scene.scene_number}: {res.message}",
+            screenshot_path=res.screenshot_path,
+        )
+    )
+    db.commit()
+    return {
+        "status": res.status,
+        "pause_reason": res.pause_reason,
+        "message": res.message,
+        "external_url": res.external_url,
+        "screenshot_path": res.screenshot_path,
+        "data": res.data,
+    }
+
+
+@router.put("/scenes/{scene_id}/timing")
+def update_scene_line_and_duration(scene_id: int, payload: SceneTimingEditIn, db: Session = Depends(get_db)):
+    """Quickly adjust scene duration or narration line right inside the Flow Queue when speech > clip time."""
+    scene = db.query(Scene).filter_by(id=scene_id).first()
+    if not scene:
+        raise HTTPException(status_code=404, detail="Scene not found.")
+    if payload.duration_sec is not None:
+        if payload.duration_sec <= 0 or payload.duration_sec > 60:
+            raise HTTPException(status_code=400, detail="duration_sec must be between 0.5 and 60s.")
+        scene.duration_sec = round(float(payload.duration_sec), 1)
+    if payload.narration_segment is not None:
+        scene.narration_segment = payload.narration_segment.strip()
+    from app.packet_service import reopen_gate_on_edit
+    reopen_gate_on_edit(db, scene.project_id, gate="gate1", reason=f"Edited Scene {scene.scene_number} timing/narration")
+    db.commit()
+    db.refresh(scene)
+    project = db.query(Project).filter_by(id=scene.project_id).first()
+    return {
+        "scene_id": scene.id,
+        "duration_sec": scene.duration_sec,
+        "narration_segment": scene.narration_segment,
+        "full_prompt": _build_full_flow_prompt(scene, video_format=project.format if project else "short"),
+        **_estimate_speech_stats(scene),
+    }
+
+
+@router.post("/scenes/{scene_id}/upload-clip", status_code=201)
+async def upload_and_verify_clip(
+    scene_id: int,
+    file: UploadFile = File(...),
+    source_adapter: str = Form("google_flow_manual_upload"),
+    db: Session = Depends(get_db),
+):
+    scene = db.query(Scene).filter_by(id=scene_id).first()
+    if not scene:
+        raise HTTPException(status_code=404, detail="Scene not found.")
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported video format '{ext}'. Allowed: {sorted(ALLOWED_VIDEO_EXTS)}")
+
+    folder = _project_clips_dir(scene.project_id)
+    dest = folder / f"scene_{scene.scene_number:02d}_{_utcnow().strftime('%Y%m%d_%H%M%S')}_{_safe_filename(file.filename or 'clip.mp4')}"
+    content = await file.read()
+    if len(content) > 250 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Clip exceeds 250 MB safety cap.")
+    dest.write_bytes(content)
+
+    # Real ffprobe verification — NEVER mark a scene COMPLETED unless verified!
+    probe = verify_video_clip(dest)
+    clip = GeneratedClip(
+        project_id=scene.project_id,
+        scene_id=scene.id,
+        file_path=str(dest.relative_to(settings.data_dir)),
+        source_adapter=source_adapter,
+        duration_sec=probe.get("duration_sec"),
+        width=probe.get("width"),
+        height=probe.get("height"),
+        verified=bool(probe.get("verified")),
+        qa_status="PASS" if probe.get("verified") else "FAILED",
+    )
+    db.add(clip)
+
+    if probe.get("verified"):
+        scene.status = "COMPLETED"
+        # Check if ALL scenes in project now have verified clips
+        all_scenes = db.query(Scene).filter_by(project_id=scene.project_id).all()
+        db.flush()
+        verified_scene_ids = {
+            c.scene_id
+            for c in db.query(GeneratedClip)
+            .filter(GeneratedClip.project_id == scene.project_id, GeneratedClip.verified.is_(True))
+            .all()
+        }
+        project = db.query(Project).filter_by(id=scene.project_id).first()
+        if project and all_scenes and all(s.id in verified_scene_ids for s in all_scenes):
+            if project.stage == "FLOW_QUEUED":
+                project.stage = "CLIPS_GENERATED"
+    else:
+        scene.status = "CLIP_ERROR"
+
+    db.add(
+        AgentLog(
+            project_id=scene.project_id,
+            level="INFO" if probe.get("verified") else "ERROR",
+            adapter="google_flow_browser_adapter",
+            message=(
+                f"Scene #{scene.scene_number} clip verified ({probe.get('width')}x{probe.get('height')}, {probe.get('duration_sec')}s)."
+                if probe.get("verified")
+                else f"Scene #{scene.scene_number} clip FAILED ffprobe verification: {probe.get('error')}"
+            ),
+        )
+    )
+    db.commit()
+    db.refresh(clip)
+    return {
+        "clip_id": clip.id,
+        "verified": clip.verified,
+        "qa_status": clip.qa_status,
+        "scene_status": scene.status,
+        "probe": probe,
+        "file_path": clip.file_path,
+    }
+
+
+@router.get("/clips/{clip_id}/file")
+def serve_clip_file(clip_id: int, db: Session = Depends(get_db)):
+    clip = db.query(GeneratedClip).filter_by(id=clip_id).first()
+    if not clip or not clip.file_path:
+        raise HTTPException(status_code=404, detail="Clip not found.")
+    resolved = (settings.data_dir / clip.file_path).resolve()
+    if settings.data_dir.resolve() not in resolved.parents or not resolved.exists():
+        raise HTTPException(status_code=404, detail="Clip missing on disk.")
+    return FileResponse(
+        str(resolved),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
+
+
+@router.put("/clips/{clip_id}")
+def update_clip_tags(clip_id: int, payload: UpdateClipIn, db: Session = Depends(get_db)):
+    """Update clip tags (`source_adapter`, `qa_status`) and/or reassign clip to another scene."""
+    clip = db.query(GeneratedClip).filter_by(id=clip_id).first()
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found.")
+
+    affected_scenes: set[int] = set()
+    if clip.scene_id is not None:
+        affected_scenes.add(clip.scene_id)
+
+    changes: list[str] = []
+    if payload.scene_id is not None and payload.scene_id != clip.scene_id:
+        target_scene = db.query(Scene).filter_by(id=payload.scene_id, project_id=clip.project_id).first()
+        if not target_scene:
+            raise HTTPException(status_code=404, detail="Target scene not found in this project.")
+        old_scene_id = clip.scene_id
+        clip.scene_id = target_scene.id
+        affected_scenes.add(target_scene.id)
+        changes.append(f"scene {old_scene_id} → {target_scene.id} (#{target_scene.scene_number})")
+
+    if payload.source_adapter is not None:
+        cleaned_tag = payload.source_adapter.strip()[:80]
+        if not cleaned_tag:
+            raise HTTPException(status_code=400, detail="Clip tag (source_adapter) cannot be empty.")
+        clip.source_adapter = cleaned_tag
+        changes.append(f"tag='{cleaned_tag}'")
+
+    if payload.qa_status is not None:
+        cleaned_status = re.sub(r"[^A-Z0-9_]+", "_", payload.qa_status.strip().upper()).strip("_")[:40]
+        if not cleaned_status:
+            raise HTTPException(status_code=400, detail="QA status tag cannot be empty.")
+        if cleaned_status in {"PASS", "APPROVED"} and not clip.verified:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot tag an unverified/corrupt clip as PASS or APPROVED — upload a valid clip first.",
+            )
+        clip.qa_status = cleaned_status
+        changes.append(f"status='{cleaned_status}'")
+
+    statuses = _recompute_scene_and_project_status(db, clip.project_id, affected_scenes)
+    db.add(
+        AgentLog(
+            project_id=clip.project_id,
+            level="INFO",
+            adapter="google_flow_browser_adapter",
+            message=f"Updated Clip #{clip.id}: {', '.join(changes) if changes else 'no changes'}.",
+        )
+    )
+    db.commit()
+    db.refresh(clip)
+    return {
+        "id": clip.id,
+        "project_id": clip.project_id,
+        "scene_id": clip.scene_id,
+        "source_adapter": clip.source_adapter,
+        "qa_status": clip.qa_status,
+        "verified": clip.verified,
+        "file_path": clip.file_path,
+        "updated_scene_statuses": statuses,
+    }
+
+
+@router.delete("/clips/{clip_id}")
+def delete_clip(clip_id: int, db: Session = Depends(get_db)):
+    """Delete an imported clip record + its file on disk (safely inside storage/) and update scene status."""
+    clip = db.query(GeneratedClip).filter_by(id=clip_id).first()
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found.")
+
+    project_id = clip.project_id
+    scene_id = clip.scene_id
+    file_path = clip.file_path
+    file_deleted = False
+
+    if file_path:
+        resolved = (settings.data_dir / file_path).resolve()
+        if settings.data_dir.resolve() in resolved.parents and resolved.exists():
+            # Only unlink if no other DB clip row references the exact same file
+            shared_refs = db.query(GeneratedClip).filter(
+                GeneratedClip.file_path == file_path,
+                GeneratedClip.id != clip.id,
+            ).count()
+            if shared_refs == 0:
+                resolved.unlink(missing_ok=True)
+                file_deleted = True
+
+    db.delete(clip)
+    statuses = _recompute_scene_and_project_status(
+        db,
+        project_id,
+        {scene_id} if scene_id is not None else set(),
+    )
+    db.add(
+        AgentLog(
+            project_id=project_id,
+            level="WARNING",
+            adapter="google_flow_browser_adapter",
+            message=f"Deleted Clip #{clip_id} ({Path(file_path).name if file_path else 'no file'}, disk_removed={file_deleted}).",
+        )
+    )
+    db.commit()
+    return {
+        "deleted": True,
+        "clip_id": clip_id,
+        "file_deleted": file_deleted,
+        "updated_scene_statuses": statuses,
+    }
+
+
+class ActiveTargetIn(BaseModel):
+    project_id: int
+    scene_id: int | None = None
+
+
+class RetagInboxIn(BaseModel):
+    scene_id: int | None = None
+    qa_status: str | None = None
+    source_adapter: str | None = None
+
+
+class DownloadsConfigIn(BaseModel):
+    enabled: bool | None = None
+    folder_path: str | None = None
+    auto_attach_active_scene: bool | None = None
+    reset_watch_since: bool = False
+
+
+@router.post("/active-target")
+def update_active_flow_target(payload: ActiveTargetIn, db: Session = Depends(get_db)):
+    if not db.query(Project).filter_by(id=payload.project_id).first():
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if payload.scene_id is not None:
+        if not db.query(Scene).filter_by(id=payload.scene_id, project_id=payload.project_id).first():
+            raise HTTPException(status_code=404, detail="Scene not found in project.")
+    return set_active_flow_target(db, payload.project_id, payload.scene_id)
+
+
+@router.get("/projects/{project_id}/inbox")
+def get_project_inbox(project_id: int, db: Session = Depends(get_db)):
+    if not db.query(Project).filter_by(id=project_id).first():
+        raise HTTPException(status_code=404, detail="Project not found.")
+    rows = db.query(InboxItem).filter_by(project_id=project_id).order_by(InboxItem.id.desc()).limit(50).all()
+    return {
+        "project_id": project_id,
+        "active_target": get_active_flow_target(db),
+        "downloads_watch": get_downloads_watch_config(db),
+        "items": [
+            {
+                "id": it.id,
+                "scene_id": it.scene_id,
+                "media_kind": it.media_kind,
+                "source": it.source,
+                "inbox_path": it.inbox_path,
+                "absolute_path": str((settings.data_dir / it.inbox_path).resolve()) if it.inbox_path else "",
+                "folder_path": str((settings.data_dir / it.inbox_path).resolve().parent) if it.inbox_path else "",
+                "file_name": Path(it.inbox_path).name if it.inbox_path else "",
+                "mime_or_ext": it.mime_or_ext,
+                "attached_clip_id": it.attached_clip_id,
+                "attached_asset_id": it.attached_asset_id,
+                "status": it.status,
+                "details": it.details or {},
+                "created_at": it.created_at.isoformat() if it.created_at else None,
+            }
+            for it in rows
+        ],
+    }
+
+
+@router.post("/projects/{project_id}/scan-downloads")
+def scan_project_downloads(
+    project_id: int,
+    scene_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    if not db.query(Project).filter_by(id=project_id).first():
+        raise HTTPException(status_code=404, detail="Project not found.")
+    browser_runtime.drain_downloads()
+    return scan_downloads_folder(db, project_id, scene_id=scene_id)
+
+
+@router.post("/inbox/{item_id}/retag")
+def retag_project_inbox_item(item_id: int, payload: RetagInboxIn, db: Session = Depends(get_db)):
+    try:
+        return retag_inbox_item(
+            db,
+            item_id,
+            scene_id=payload.scene_id,
+            qa_status=payload.qa_status,
+            source_adapter=payload.source_adapter,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/downloads-config")
+def read_downloads_config(db: Session = Depends(get_db)):
+    return get_downloads_watch_config(db)
+
+
+@router.put("/downloads-config")
+def update_downloads_config(payload: DownloadsConfigIn, db: Session = Depends(get_db)):
+    since_ts = _utcnow().timestamp() if payload.reset_watch_since else None
+    return set_downloads_watch_config(
+        db,
+        enabled=payload.enabled,
+        folder_path=payload.folder_path,
+        auto_attach_active_scene=payload.auto_attach_active_scene,
+        watch_since_ts=since_ts,
+    )

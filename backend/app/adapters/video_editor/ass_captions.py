@@ -1,0 +1,210 @@
+"""Phase 4 — Sharp Monochrome .ass English Captions & Optional Top Pillow HUD Overlay."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageFont
+
+FONTS_DIR = Path("/usr/share/fonts/truetype/dejavu")
+
+
+def _fmt_ass_time(ms: int) -> str:
+    clamped = max(0, int(ms))
+    cs_total = clamped // 10
+    h = cs_total // 360000
+    m = (cs_total // 6000) % 60
+    s = (cs_total // 100) % 60
+    cs = cs_total % 100
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _escape_ass_text(word: str) -> str:
+    return (word or "").replace("{", "(").replace("}", ")").replace("\\", "")
+
+
+def _hex_to_ass_bgr(hex_str: str, fallback: str = "&H00181B19") -> str:
+    h = (hex_str or "").strip().lstrip("#")
+    if len(h) != 6:
+        return fallback
+    r, g, b = h[0:2], h[2:4], h[4:6]
+    return f"&H00{b.upper()}{g.upper()}{r.upper()}"
+
+
+def _hex_to_rgba(hex_str: str, alpha: int = 255, fallback: tuple[int, int, int] = (25, 27, 24)) -> tuple[int, int, int, int]:
+    h = (hex_str or "").strip().lstrip("#")
+    if len(h) != 6:
+        return (*fallback, alpha)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
+    except ValueError:
+        return (*fallback, alpha)
+
+
+def generate_monochrome_ass_captions(
+    timing_data: dict[str, Any],
+    out_ass_path: Path,
+    *,
+    width: int = 1080,
+    height: int = 1920,
+    chunk_size: int = 4,
+    theme: dict[str, Any] | None = None,
+) -> Path:
+    """Build channel-themed sharp .ass captions synced to timing.json (3-4 word chunks, active-word pill)."""
+    th = dict(theme or {})
+    font_name = str(th.get("font") or "DejaVu Sans")
+    default_sz = 64 if height >= 1600 else 44
+    font_size = int(th.get("size") or default_sz)
+    if height < 1600 and th.get("size"):
+        font_size = max(28, int(round(int(th["size"]) * (height / 1920.0))))
+    margin_v = int(th.get("margin_v") or (380 if height >= width else 110))
+    if height < 1600 and th.get("margin_v"):
+        margin_v = max(60, int(round(int(th["margin_v"]) * (height / 1920.0))))
+    margin_r = int(th.get("margin_r") or (140 if height >= width else 120))
+    margin_l = int(th.get("margin_l") or 80)
+
+    c_primary = _hex_to_ass_bgr(str(th.get("primary_color") or "#191B18"), "&H00181B19")
+    c_pill_bg = _hex_to_ass_bgr(str(th.get("pill_bg_color") or "#191B18"), "&H00181B19")
+    c_pill_txt = _hex_to_ass_bgr(str(th.get("pill_text_color") or "#F4F3EE"), "&H00EEF3F4")
+    c_outline = _hex_to_ass_bgr(str(th.get("outline_color") or "#F4F3EE"), "&H00EEF3F4")
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "Title: Kivn Channel Captions\n"
+        f"PlayResX: {width}\n"
+        f"PlayResY: {height}\n"
+        "WrapStyle: 2\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},{font_size},{c_primary},{c_primary},{c_outline},{c_outline},"
+        f"-1,0,0,0,100,100,0,0,1,3,0,2,{margin_l},{margin_r},{margin_v},1\n"
+        f"Style: PaperCard,{font_name},{font_size},{c_primary},{c_primary},{c_outline},{c_outline},"
+        f"-1,0,0,0,100,100,0,0,3,10,0,2,{margin_l},{margin_r},{margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    events: list[str] = []
+    for sc in timing_data.get("scenes") or []:
+        text = str(sc.get("text") or "").strip()
+        if not text:
+            continue
+        start_ms = int(sc.get("start_ms") or 0)
+        end_ms = max(start_ms + 250, int(sc.get("end_ms") or (start_ms + 1000)))
+        words = [w for w in text.split() if w]
+        if not words:
+            continue
+
+        total_dur = max(250, end_ms - start_ms)
+        total_chars = max(1, sum(len(w) for w in words))
+
+        chunks: list[list[str]] = []
+        idx = 0
+        size = max(3, min(4, int(chunk_size)))
+        while idx < len(words):
+            rem = len(words) - idx
+            step = size if rem > size + 1 or rem <= size else max(2, rem // 2)
+            chunks.append(words[idx : idx + step])
+            idx += step
+
+        cur_ms = start_ms
+        for ch_words in chunks:
+            ch_chars = max(1, sum(len(w) for w in ch_words))
+            ch_dur = max(200, int(round(total_dur * (ch_chars / total_chars))))
+            ch_start = cur_ms
+            ch_end = min(end_ms, ch_start + ch_dur) if ch_words != chunks[-1] else end_ms
+
+            w_cursor = ch_start
+            for w_idx, active_w in enumerate(ch_words):
+                w_dur = max(120, int(round((ch_end - ch_start) * (len(active_w) / ch_chars))))
+                w_start = w_cursor
+                w_end = min(ch_end, w_start + w_dur) if w_idx < len(ch_words) - 1 else ch_end
+                if w_end <= w_start:
+                    w_end = w_start + 80
+
+                styled_tokens: list[str] = []
+                for tok_i, tok in enumerate(ch_words):
+                    safe_tok = _escape_ass_text(tok)
+                    if tok_i == w_idx:
+                        styled_tokens.append(
+                            rf"{{\1c{c_pill_txt}&\3c{c_pill_bg}&\4c{c_pill_bg}&\bord10\shad0}}"
+                            + safe_tok
+                            + r"{\r}"
+                        )
+                    else:
+                        styled_tokens.append(safe_tok)
+                line_txt = " ".join(styled_tokens)
+                events.append(
+                    f"Dialogue: 0,{_fmt_ass_time(w_start)},{_fmt_ass_time(w_end)},Default,,0,0,0,,{line_txt}"
+                )
+                w_cursor = w_end
+            cur_ms = ch_end
+
+    out_ass_path.parent.mkdir(parents=True, exist_ok=True)
+    out_ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return out_ass_path
+
+
+def render_hud_overlay_png(
+    out_png: Path,
+    *,
+    exercise_title: str,
+    badge_text: str = "L1 · 2-1-1 TEMPO",
+    width: int = 1080,
+    hud_style: dict[str, Any] | None = None,
+) -> Path:
+    """Render a transparent-background channel-themed top HUD card PNG via Pillow."""
+    st = dict(hud_style or {})
+    bg_rgba = _hex_to_rgba(str(st.get("bg_hex") or "#FFFFFF"), alpha=245, fallback=(255, 255, 255))
+    border_rgba = _hex_to_rgba(str(st.get("border_hex") or "#8E908B"), alpha=255, fallback=(142, 144, 139))
+    title_rgba = _hex_to_rgba(str(st.get("title_hex") or "#191B18"), alpha=255, fallback=(25, 27, 24))
+    badge_bg_rgba = _hex_to_rgba(str(st.get("badge_bg_hex") or "#191B18"), alpha=255, fallback=(25, 27, 24))
+    badge_txt_rgba = _hex_to_rgba(str(st.get("badge_text_hex") or "#F4F3EE"), alpha=255, fallback=(244, 243, 238))
+
+    hud_h = max(136, int(round(width * 0.145)))
+    img = Image.new("RGBA", (width, hud_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    pad_x = max(28, int(round(width * 0.042)))
+    pad_y = 10
+    card_rect = [pad_x, pad_y, width - pad_x, hud_h - pad_y]
+    draw.rounded_rectangle(card_rect, radius=18, fill=bg_rgba, outline=border_rgba, width=3)
+
+    serif_sz = max(22, int(round(width * 0.032)))
+    mono_sz = max(16, int(round(width * 0.020)))
+    try:
+        serif_font = ImageFont.truetype(str(FONTS_DIR / "DejaVuSerif-Bold.ttf"), serif_sz)
+        mono_font = ImageFont.truetype(str(FONTS_DIR / "DejaVuSansMono-Bold.ttf"), mono_sz)
+    except OSError:
+        serif_font = ImageFont.load_default()
+        mono_font = ImageFont.load_default()
+
+    # Reserve right side for optional channel watermark logo so text & badge never overlap it
+    text_x = pad_x + 28
+    max_text_w = max(200, (width - pad_x - 165) - text_x)
+    title_clean = (exercise_title or "Channel Drill").strip()
+    while len(title_clean) > 8 and draw.textbbox((0, 0), title_clean, font=serif_font)[2] > max_text_w:
+        title_clean = title_clean[:-2].rstrip() + "…"
+    draw.text((text_x, pad_y + 20), title_clean, font=serif_font, fill=title_rgba)
+
+    if badge_text.strip():
+        pill_txt = badge_text.strip().upper()[:28]
+        bbox = draw.textbbox((0, 0), pill_txt, font=mono_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        pw = tw + 26
+        ph = th + 14
+        px1 = text_x
+        py1 = pad_y + 20 + serif_sz + 14
+        px2 = min(px1 + pw, width - pad_x - 165)
+        draw.rounded_rectangle([px1, py1, px2, py1 + ph], radius=999, fill=badge_bg_rgba)
+        draw.text((px1 + 13, py1 + 6), pill_txt, font=mono_font, fill=badge_txt_rgba)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png, format="PNG")
+    return out_png

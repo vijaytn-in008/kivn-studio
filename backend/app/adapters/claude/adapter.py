@@ -1,0 +1,23 @@
+"""Isolated browser-first adapter for https://claude.ai."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.adapters.base import AdapterResult
+from app.adapters.web_chat_runner import run_web_chat_prompt
+
+ADAPTER_DIR = Path(__file__).parent
+
+
+def run_prompt(
+    prompt_text: str,
+    account_key: str | None = None,
+    reference_image_paths: list[str] | None = None,
+) -> AdapterResult:
+    return run_web_chat_prompt(
+        service_key="claude",
+        adapter_dir=ADAPTER_DIR,
+        prompt_text=prompt_text,
+        account_key=account_key,
+        reference_image_paths=reference_image_paths,
+    )

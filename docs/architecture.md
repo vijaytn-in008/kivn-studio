@@ -1,0 +1,21 @@
+# Kivn Studio — Architecture Overview
+
+- **Execution Model:** Browser-first, **zero mandatory API keys**, sequential single-worker (`max_workers=1`).
+- **Backend:** FastAPI + SQLAlchemy + SQLite (WAL mode, foreign keys ON) + APScheduler + `psutil` + Playwright + FFmpeg 7.1.
+- **Frontend:** React 18 + Vite 6 + TypeScript (**Obsidian Studio** design system, zero external CDN requests, ~84 KB gzipped JS served directly by FastAPI).
+- **Persistent Multi-Account Browser Runtime (`backend/app/browser/runtime.py`):**
+  - One isolated `0700` Chromium profile directory per account under `storage/browser_profiles/`.
+  - Only **1 profile active at a time** (protects Intel i3 / 8 GB RAM). Switching cleanly closes the prior profile and flushes cookies to disk.
+  - Strict backend-enforced site allowlists (**HTTP `403`** on disallowed sites) + singleton `YT Channel` role (**HTTP `409`**).
+  - Account-level `Channel` ownership binding (`owner_account_key`) ensures YouTube Studio opens strictly in the linked account.
+- **Modular Adapters (`backend/app/adapters/`):**
+  - `chatgpt/`, `gemini/`, `claude/`, `google_flow/`, `youtube_studio/`, `research/`, `video_editor/ffmpeg_backend.py` (with `selectors.json` + `PAUSED_FOR_HUMAN` + manual fallback everywhere).
+- **Workflow & Safety Gates (`backend/app/workflow.py`):**
+  - 15-state deterministic state machine with 5 backend-enforced human approval gates (`HTTP 409`) and explicit `PUBLISH PUBLIC` confirmation.
+  - Calisthenics safety heuristic scanner + mandatory human form-verification checkbox before script approval.
+  - RAM-aware coordinator (`82%` warning, `92%` critical deferral) + account batching.
+- **Multi-Channel Architecture Rule (Mandatory from V2 Phase 2 onward):**
+  - **Strict `channel_id` scoping:** Every Channel Brain module (`Channel Bible`, `Visual Kit`, `Domain Library`, `Voice Kit`, `Music Library`, `Memory`, and `Analytics`) is strictly isolated by `channel_id` with zero cross-channel leakage.
+  - **Niche-agnostic Domain Library:** Formerly "Exercise Library" — seeded with calisthenics movements for `Calkith Training`, but editable for any niche/category.
+  - **Per-channel workflow configuration:** Gate 1 & Gate 2 safety/review checklists, `default_format`, and `visual_mode` are configured per channel (never hardcoded to calisthenics).
+  - **Multi-channel YouTube Studio support (Phase 5):** Support per-channel `youtube_channel_id` Studio URLs and allow **multiple** `yt_channel` browser accounts (1 linked `yt_channel` account per channel instead of a global 1-account limit).

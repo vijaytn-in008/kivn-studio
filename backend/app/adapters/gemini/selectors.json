@@ -1,0 +1,27 @@
+{
+  "service_key": "gemini",
+  "url": "https://gemini.google.com/app",
+  "input_selectors": [
+    "rich-textarea div[contenteditable='true']",
+    "div[contenteditable='true'][role='textbox']",
+    "textarea[aria-label*='prompt']"
+  ],
+  "send_selectors": [
+    "button[aria-label*='Send message']:not([disabled])",
+    "button.send-button:not([disabled])",
+    "button[aria-label*='Send']:not([disabled])",
+    "button[aria-label*='Send message']",
+    "button.send-button"
+  ],
+  "response_selectors": [
+    "model-response .markdown",
+    "model-response pre code",
+    "model-response",
+    "message-content",
+    "[data-test-id='code-content']"
+  ],
+  "generating_selectors": [
+    "button[aria-label*='Stop response']",
+    "mat-progress-bar"
+  ]
+}

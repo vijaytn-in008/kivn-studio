@@ -1,0 +1,31 @@
+{
+  "service_key": "claude",
+  "url": "https://claude.ai/new",
+  "input_selectors": [
+    "div[contenteditable='true'].ProseMirror",
+    "div[contenteditable='true'][enterkeyhint='enter']",
+    "div[contenteditable='true'][role='textbox']",
+    "fieldset div[contenteditable='true']"
+  ],
+  "send_selectors": [
+    "button[aria-label='Send Message']:not([disabled])",
+    "button[aria-label='Send message']:not([disabled])",
+    "button[aria-label*='Send']:not([disabled])",
+    "button[aria-label='Send Message']",
+    "button[aria-label='Send message']"
+  ],
+  "response_selectors": [
+    "[data-is-streaming='false'] .font-claude-response",
+    "[data-is-streaming='false'] .font-claude-message",
+    ".font-claude-response pre code",
+    ".font-claude-response",
+    ".font-claude-message",
+    "[data-testid='chat-message-content']",
+    ".standard-markdown"
+  ],
+  "generating_selectors": [
+    "button[aria-label='Stop Response']",
+    "button[aria-label*='Stop']",
+    "[data-is-streaming='true']"
+  ]
+}

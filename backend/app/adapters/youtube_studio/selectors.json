@@ -1,0 +1,48 @@
+{
+  "service_key": "youtube_studio",
+  "url": "https://studio.youtube.com",
+  "create_button_selectors": [
+    "#create-icon",
+    "button#create-icon",
+    "ytcp-button#create-icon",
+    "ytcp-button:has-text('Create')"
+  ],
+  "upload_menu_selectors": [
+    "tp-yt-paper-item:has-text('Upload videos')",
+    "#text-item-0"
+  ],
+  "file_input_selectors": [
+    "input[type='file'][name='Filedata']",
+    "input[type='file']"
+  ],
+  "title_selectors": [
+    "#title-textarea #textbox",
+    "ytcp-social-suggestions-textbox#title-textarea #textbox",
+    "div[aria-label*='Add a title']"
+  ],
+  "description_selectors": [
+    "#description-textarea #textbox",
+    "ytcp-social-suggestions-textbox#description-textarea #textbox",
+    "div[aria-label*='Tell viewers about your video']"
+  ],
+  "thumbnail_input_selectors": [
+    "ytcp-thumbnail-uploader input#file-loader",
+    "ytcp-video-thumbnail-with-info input[type='file']",
+    "input#file-loader"
+  ],
+  "not_kids_selectors": [
+    "tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']",
+    "tp-yt-paper-radio-button:has-text('not made for kids')"
+  ],
+  "made_for_kids_selectors": [
+    "tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_MFK']"
+  ],
+  "show_more_selectors": [
+    "ytcp-button#toggle-button",
+    "button:has-text('Show more')"
+  ],
+  "tags_input_selectors": [
+    "input[aria-label='Tags']",
+    "ytcp-free-text-chip-bar input#text-input"
+  ]
+}

@@ -1,0 +1,66 @@
+/* KIVN STUDIO — OBSIDIAN STUDIO DESIGN TOKENS
+ * Official black-gradient desktop workstation palette.
+ * Zero external CDN requests (offline & privacy-first).
+ */
+
+:root {
+  /* Official Core Palette */
+  --obsidian: #090A0C;
+  --carbon: #101216;
+  --graphite: #171A1F;
+  --slate: #22262D;
+  --steel: #343A43;
+  --silver: #B9BEC7;
+  --ivory: #F1F0ED;
+  --ice-blue: #8299B5;
+
+  /* Derived Neutrals & Text Hierarchy */
+  --text-primary: var(--ivory);
+  --text-secondary: var(--silver);
+  --text-muted: #7C8491;
+  --border: #252A33;
+  --border-subtle: #1D2128;
+  --border-strong: var(--steel);
+
+  /* Selective Accent */
+  --accent: var(--ice-blue);
+  --accent-bright: #9AB0CB;
+  --accent-tint: rgba(130, 153, 181, 0.12);
+  --accent-border: rgba(130, 153, 181, 0.34);
+
+  /* Functional Colours */
+  --success: #65B58D;
+  --success-tint: rgba(101, 181, 141, 0.11);
+  --success-border: rgba(101, 181, 141, 0.32);
+
+  --warning: #D4A65F;
+  --warning-tint: rgba(212, 166, 95, 0.11);
+  --warning-border: rgba(212, 166, 95, 0.34);
+
+  --error: #D97878;
+  --error-tint: rgba(217, 120, 120, 0.11);
+  --error-border: rgba(217, 120, 120, 0.34);
+
+  /* Restrained Directional Gradients (selected major surfaces only) */
+  --grad-panel: linear-gradient(155deg, #191D23 0%, #111318 65%, #0D0F13 100%);
+  --grad-card: linear-gradient(160deg, #1B1F26 0%, #14171C 100%);
+  --grad-card-hover: linear-gradient(160deg, #21262E 0%, #171B21 100%);
+  --grad-header: linear-gradient(180deg, #14171C 0%, #0E1014 100%);
+
+  /* Typography */
+  --font-sans: "Geist", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+
+  /* Radii (restrained desktop precision) */
+  --r-sm: 5px;
+  --r-md: 7px;
+  --r-lg: 9px;
+
+  /* Layout Metrics */
+  --sidebar-w: 232px;
+  --sidebar-collapsed-w: 62px;
+  --topbar-h: 52px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}
