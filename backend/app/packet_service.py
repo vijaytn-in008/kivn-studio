@@ -986,6 +986,9 @@ Return STRICT JSON ONLY (no prose outside JSON):
 }}
 ```
 """
+    from app.ai_contract import ensure_outbound_json_contract
+
+    prompt = ensure_outbound_json_contract(prompt, "claude_production_packet")
     return {
         "prompt": prompt,
         "target_service": script_route.get("primary", "claude"),

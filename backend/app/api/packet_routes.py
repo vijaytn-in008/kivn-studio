@@ -285,9 +285,12 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
                 prompt_bundle["prompt"],
                 account_key=chosen_account,
                 reference_image_paths=ref_paths or None,
+                expected_stage_contract="claude_production_packet",
             )
         except AccountAccessDenied as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if isinstance(res.data, dict) and res.data.get("json_repair_attempted"):
+            repaired_once = True
         if res.status != "SUCCEEDED":
             return {
                 "status": res.status,
@@ -295,6 +298,10 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
                 "message": res.message,
                 "external_url": res.external_url,
                 "screenshot_path": res.screenshot_path,
+                "error_code": (res.data or {}).get("error_code"),
+                "missing_keys": list((res.data or {}).get("missing_keys") or []),
+                "raw_text": str((res.data or {}).get("raw_text") or (res.data or {}).get("response_text") or ""),
+                "repaired_once": repaired_once,
                 "prompt": prompt_bundle["prompt"],
                 "attached_refs": ref_paths,
                 "packet": _serialize_packet(db, pkt),
@@ -319,7 +326,8 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
         parse_errors = [str(exc)]
 
     # 1 automatic schema-repair retry when AI returned invalid JSON/schema and not manual paste
-    if parse_errors and not payload.raw_json_override:
+    # (Skip if the browser runner already executed its 1x same-tab repair!)
+    if parse_errors and not payload.raw_json_override and not repaired_once:
         repaired_once = True
         repair_prompt = build_schema_repair_prompt(raw_text, parse_errors)
         try:

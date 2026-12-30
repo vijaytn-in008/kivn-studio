@@ -1229,23 +1229,36 @@ def get_channel_covered_topics(db: Session, channel_id: int) -> list[dict[str, A
     }
     for p in projects:
         pub = pubs_by_pid.get(p.id)
-        for cand_title in [p.title, pub.title if (pub and pub.title) else ""]:
-            t = (cand_title or "").strip()
-            nk = normalize_project_title(t)
-            if not nk or nk in seen_keys:
-                continue
-            seen_keys.add(nk)
-            is_posted = p.stage in ("PUBLISHED", "ANALYTICS_MONITORING", "LEARNING_COMPLETE") or bool(pub and pub.youtube_video_url)
-            covered.append(
-                {
-                    "title": t,
-                    "norm_title": nk,
-                    "source": f"Project #{p.id} ({p.stage})",
-                    "project_id": p.id,
-                    "is_published": is_posted,
-                    "stage": p.stage,
-                }
-            )
+        is_posted = p.stage in ("PUBLISHED", "ANALYTICS_MONITORING", "LEARNING_COMPLETE") or bool(pub and pub.youtube_video_url)
+        pub_title = (pub.title or "").strip() if pub else ""
+        proj_title = (p.title or "").strip()
+        canonical_title = (pub_title if (is_posted and pub_title) else (proj_title or pub_title)).strip()
+        nk = normalize_project_title(canonical_title)
+        if not nk:
+            continue
+        alt_norms = sorted(
+            {
+                n
+                for n in (normalize_project_title(proj_title), normalize_project_title(pub_title))
+                if n
+            }
+        )
+        if nk in seen_keys:
+            continue
+        seen_keys.add(nk)
+        for an in alt_norms:
+            seen_keys.add(an)
+        covered.append(
+            {
+                "title": canonical_title,
+                "norm_title": nk,
+                "alt_norm_titles": alt_norms,
+                "source": f"Project #{p.id} ({p.stage})",
+                "project_id": p.id,
+                "is_published": is_posted,
+                "stage": p.stage,
+            }
+        )
 
     for m in (
         db.query(ChannelMemoryEvent)
@@ -1274,14 +1287,56 @@ def get_channel_covered_topics(db: Session, channel_id: int) -> list[dict[str, A
 
 
 def format_already_covered_exclusion_block(db: Session, channel_id: int) -> str:
-    """Explicit block injected into EVERY research/creative/script prompt BEFORE AI runs."""
+    """Explicit block injected into EVERY research/creative/script prompt BEFORE AI runs.
+
+    Deduplicates strictly by `project_id` (canonical latest title only) and near-duplicate
+    normalized titles so renamed copies of the same video never print twice.
+    """
+    import difflib
+
     covered = get_channel_covered_topics(db, channel_id)
     if not covered:
+        return ""
+    deduped: list[dict[str, Any]] = []
+    seen_pids: set[int] = set()
+    seen_norms: list[str] = []
+    seen_kw_sets: list[set[str]] = []
+
+    for item in covered:
+        pid = item.get("project_id")
+        if pid is not None:
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+        nk = str(item.get("norm_title") or normalize_project_title(str(item.get("title") or "")))
+        if not nk:
+            continue
+        if nk in seen_norms:
+            continue
+        kws = _keywords(str(item.get("title") or ""))
+        is_near_dup = False
+        for prev_nk, prev_kws in zip(seen_norms, seen_kw_sets):
+            if difflib.SequenceMatcher(None, nk, prev_nk).ratio() >= 0.85:
+                is_near_dup = True
+                break
+            if kws and prev_kws:
+                overlap = kws & prev_kws
+                sim = len(overlap) / max(1, min(len(kws), len(prev_kws)))
+                if len(overlap) >= 3 and sim >= 0.8:
+                    is_near_dup = True
+                    break
+        if is_near_dup:
+            continue
+        seen_norms.append(nk)
+        seen_kw_sets.append(kws)
+        deduped.append(item)
+
+    if not deduped:
         return ""
     lines = [
         "**ALREADY COVERED / PUBLISHED ON THIS CHANNEL — STRICTLY DO NOT SUGGEST, REPEAT, OR REWORD THESE:**"
     ]
-    for item in covered[:60]:
+    for item in deduped[:60]:
         tag = "PUBLISHED" if item["is_published"] else item["stage"]
         lines.append(f"- [{tag}] {item['title']}")
     lines.append(
@@ -1309,7 +1364,8 @@ def is_content_already_covered(
 
     covered = get_channel_covered_topics(db, channel_id)
     for item in covered:
-        if nk and item["norm_title"] == nk:
+        alt_norms = set(item.get("alt_norm_titles") or [])
+        if nk and (item["norm_title"] == nk or nk in alt_norms):
             return True, {**item, "reason": "exact_title_match", "score": 1.0}
         if not item.get("is_published"):
             continue
@@ -2113,6 +2169,17 @@ def assemble_stage_prompt(
     elif project:
         sections.append(f"**Project Title:** {project.title} ({project.format})")
 
+    from app.ai_contract import ensure_outbound_json_contract
+
+    assembled_prompt = "\n\n".join(sections)
+    stage_contract_map = {
+        "creative": "creative_director_ideas",
+        "script": "claude_production_packet",
+        "seo": "seo_package",
+    }
+    if stage in stage_contract_map:
+        assembled_prompt = ensure_outbound_json_contract(assembled_prompt, stage_contract_map[stage])
+
     return {
         "channel_id": channel_id,
         "stage": stage,
@@ -2121,7 +2188,7 @@ def assemble_stage_prompt(
         "fallback_services": stage_route.get("fallback", []),
         "fallback_account": stage_route.get("fallback_account", ""),
         "stage_route": stage_route,
-        "prompt": "\n\n".join(sections),
+        "prompt": assembled_prompt,
         "budget": budget,
         "repetition_warning": rep_check if rep_check["is_repetitive"] else None,
         "cooldown_warnings": cooldown_info["warnings"],
@@ -2307,8 +2374,16 @@ def build_gemini_discovery_prompt(
     channel_id: int,
     *,
     focus_hint: str = "",
+    raw_custom_prompt: bool = False,
 ) -> dict[str, Any]:
-    """Stage 1 — Deep Competitor Viral Research Prompt Builder (default engine: Gemini)."""
+    """Stage 1 — Deep Competitor Viral Research Prompt Builder (default engine: Gemini).
+
+    Never guesses passthrough via length/keyword heuristics: skips the Channel Brain wrapper
+    ONLY when `raw_custom_prompt=True`. Always enforces the outbound `gemini_discovery` JSON
+    contract on every return path.
+    """
+    from app.ai_contract import ensure_outbound_json_contract
+
     channel = db.query(Channel).filter_by(id=channel_id).first()
     if not channel:
         raise ValueError(f"Channel #{channel_id} not found.")
@@ -2316,21 +2391,13 @@ def build_gemini_discovery_prompt(
     bible = dict(brain.bible or {})
     exclusion_block = format_already_covered_exclusion_block(db, channel_id)
     is_calkith = "calkith" in (channel.name or "").lower()
-    clean_hint = focus_hint.strip()
-    is_full_custom = bool(
-        clean_hint
-        and (
-            len(clean_hint) > 280
-            or any(
-                tok in clean_hint.lower()
-                for tok in ("role:", "strict valid json", "output mode:", "required json", "return only valid json")
-            )
-        )
-    )
-    if is_full_custom:
+    clean_hint = (focus_hint or "").strip()
+
+    if raw_custom_prompt and clean_hint:
         custom_prompt = clean_hint
         if exclusion_block and "already covered" not in custom_prompt.lower():
             custom_prompt = f"{custom_prompt}\n\n{exclusion_block}"
+        custom_prompt = ensure_outbound_json_contract(custom_prompt, "gemini_discovery")
         return {
             "channel_id": channel_id,
             "target_service": "gemini",
@@ -2339,13 +2406,17 @@ def build_gemini_discovery_prompt(
             "prompt": custom_prompt,
         }
 
-    niche_focus = (
-        clean_hint
-        or (
-            "no-equipment calisthenics, flexibility, and mobility home workouts"
-            if is_calkith
-            else (channel.niche or "general educational Shorts")
-        )
+    default_niche = (
+        "no-equipment calisthenics, flexibility, and mobility home workouts"
+        if is_calkith
+        else (channel.niche or "general educational Shorts")
+    )
+    is_multiline_brief = bool(clean_hint and ("\n" in clean_hint or len(clean_hint) > 180))
+    niche_focus = default_niche if is_multiline_brief else (clean_hint or default_niche)
+    user_brief_section = (
+        f"\n### Specific Research Focus / Brief\n{clean_hint}\n"
+        if is_multiline_brief
+        else ""
     )
 
     prompt = f"""You are a **Viral YouTube Shorts Competitor Researcher** for **{channel.name}** ({niche_focus}).
@@ -2355,7 +2426,7 @@ def build_gemini_discovery_prompt(
 - Mark ANY unverified view count, URL, or publish date explicitly as `"unverified"`. NEVER invent stats!
 - Output STRICT JSON ONLY (no prose outside the JSON block).
 - Camera analysis MUST use our **Cinematic Orbital Camera format**: `camera_start_angle -> camera_movement -> camera_end_angle` (max 90° orbit per clip; e.g., `front_right_45 -> smooth_orbit_right_45 -> side_profile_right`).
-{chr(10) + exclusion_block + chr(10) if exclusion_block else ''}
+{user_brief_section}{chr(10) + exclusion_block + chr(10) if exclusion_block else ''}
 ### Channel Context
 - **Audience:** {bible.get('audience', '')}
 - **Promise:** {bible.get('promise', '')}
@@ -2421,10 +2492,12 @@ def build_gemini_discovery_prompt(
 }}
 ```
 """
+    prompt = ensure_outbound_json_contract(prompt, "gemini_discovery")
     return {
         "channel_id": channel_id,
         "target_service": "gemini",
         "niche_focus": niche_focus,
+        "is_custom_prompt": False,
         "prompt": prompt,
     }
 
@@ -2435,6 +2508,8 @@ def build_chatgpt_validation_prompt(
     gemini_raw_json: str,
 ) -> dict[str, Any]:
     """Stage 2 — Independent ChatGPT Validation Prompt embedding Gemini JSON + Channel Brain constraints."""
+    from app.ai_contract import ensure_outbound_json_contract
+
     channel = db.query(Channel).filter_by(id=channel_id).first()
     if not channel:
         raise ValueError(f"Channel #{channel_id} not found.")
@@ -2444,10 +2519,16 @@ def build_chatgpt_validation_prompt(
     emotion_keys = [c["emotion_key"] for c in normalize_emotions_list(brain.emotions_json, is_calkith=is_calkith)]
     active_props = [p["prop_key"] for p in normalize_props_library(brain.props_library_json, is_calkith=is_calkith) if p.get("is_active", True)]
     exclusion_block = format_already_covered_exclusion_block(db, channel_id)
+    raw_gemini = (gemini_raw_json or "").strip()
+    teardowns_note = (
+        "\n- Note: Stage 1 contains `competitor_teardowns` entries — validate every entry under `competitor_teardowns` cleanly alongside or as `outliers`."
+        if '"competitor_teardowns"' in raw_gemini
+        else ""
+    )
 
     prompt = f"""You are an **Independent Brand & Feasibility Validator** for **{channel.name}**.
 Audit and validate the Gemini Discovery research JSON below against our Channel Brain constraints.
-Score every pattern & candidate topic, REJECT unrenderable 3D/CGI gimmicks or brand-breaking trends, and refine winning topics into production-ready specs using our **Cinematic Orbital Camera System** (`camera_start_angle -> camera_movement -> camera_end_angle`, max 90° orbit per clip).
+Score every pattern & candidate topic, REJECT unrenderable 3D/CGI gimmicks or brand-breaking trends, and refine winning topics into production-ready specs using our **Cinematic Orbital Camera System** (`camera_start_angle -> camera_movement -> camera_end_angle`, max 90° orbit per clip).{teardowns_note}
 
 ### Hard Channel Brain Constraints
 - **Visual Style:** Monochrome charcoal-on-warm-paper sketchbook aesthetic (zero color accents, clean proportions, NO ugly extra faces).
@@ -2459,7 +2540,7 @@ Score every pattern & candidate topic, REJECT unrenderable 3D/CGI gimmicks or br
 {chr(10) + exclusion_block + chr(10) if exclusion_block else ''}
 ### Gemini Stage 1 Research JSON to Validate
 ```json
-{(gemini_raw_json or '').strip()}
+{raw_gemini}
 ```
 
 ### Required Strict JSON Output Schema
@@ -2511,6 +2592,7 @@ Return ONLY valid JSON:
 ```
 Allowed values: `flow_render_feasibility` = `high` | `medium` | `low`; `verdict` = `APPROVE` | `MODIFY` | `REJECT`.
 """
+    prompt = ensure_outbound_json_contract(prompt, "chatgpt_validation")
     return {
         "channel_id": channel_id,
         "target_service": "chatgpt",

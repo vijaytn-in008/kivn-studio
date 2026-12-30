@@ -257,6 +257,9 @@ Return STRICT JSON:
 }}
 ```
 """
+    from app.ai_contract import ensure_outbound_json_contract
+
+    prompt = ensure_outbound_json_contract(prompt, "seo_package")
     return {"prompt": prompt, "target_service": "chatgpt"}
 
 

@@ -412,7 +412,7 @@ def test_run_chained_gemini_then_chatgpt_autofeeds_validator_and_stays_review_on
 
     seen_calls: list[tuple[str, str]] = []
 
-    def fake_gemini(prompt_text, account_key=None, reference_image_paths=None):
+    def fake_gemini(prompt_text, account_key=None, reference_image_paths=None, expected_stage_contract=None):
         seen_calls.append(("gemini", prompt_text))
         return AdapterResult(
             status="SUCCEEDED",
@@ -420,7 +420,7 @@ def test_run_chained_gemini_then_chatgpt_autofeeds_validator_and_stays_review_on
             data={"response_text": json.dumps(GEMINI_STAGE1_JSON)},
         )
 
-    def fake_chatgpt(prompt_text, account_key=None, reference_image_paths=None):
+    def fake_chatgpt(prompt_text, account_key=None, reference_image_paths=None, expected_stage_contract=None):
         seen_calls.append(("chatgpt", prompt_text))
         return AdapterResult(
             status="SUCCEEDED",
@@ -466,11 +466,11 @@ def test_shared_account_custom_gemini_prompt_passthrough_and_3d_orbital_directio
 
     seen_accts: list[tuple[str, str | None, str]] = []
 
-    def fake_gemini(prompt_text, account_key=None, reference_image_paths=None):
+    def fake_gemini(prompt_text, account_key=None, reference_image_paths=None, expected_stage_contract=None):
         seen_accts.append(("gemini", account_key, prompt_text))
         return AdapterResult(status="SUCCEEDED", message="ok", data={"response_text": json.dumps(GEMINI_STAGE1_JSON)})
 
-    def fake_chatgpt(prompt_text, account_key=None, reference_image_paths=None):
+    def fake_chatgpt(prompt_text, account_key=None, reference_image_paths=None, expected_stage_contract=None):
         seen_accts.append(("chatgpt", account_key, prompt_text))
         return AdapterResult(status="SUCCEEDED", message="ok", data={"response_text": json.dumps(CHATGPT_STAGE2_JSON)})
 
@@ -480,7 +480,7 @@ def test_shared_account_custom_gemini_prompt_passthrough_and_3d_orbital_directio
     custom_prompt = "Role: Competitor Analyst. Output Mode: STRICT VALID JSON ONLY. Analyze calisthenics mobility Shorts."
     res = client.post(
         f"/api/brain/channels/{cid}/research-sessions/run-chained",
-        json={"focus_hint": custom_prompt, "gemini_account_key": "primary"},
+        json={"focus_hint": custom_prompt, "raw_custom_prompt": True, "gemini_account_key": "primary"},
     )
     assert res.status_code == 200, res.text
     assert seen_accts[0][1] == "primary"

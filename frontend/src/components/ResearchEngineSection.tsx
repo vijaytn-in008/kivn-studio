@@ -16,6 +16,7 @@ export function ResearchEngineSection({
   const [sessions, setSessions] = useState<any[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [focusHint, setFocusHint] = useState("");
+  const [rawCustomPrompt, setRawCustomPrompt] = useState(false);
   const [geminiJsonInput, setGeminiJsonInput] = useState("");
   const [chatgptJsonInput, setChatgptJsonInput] = useState("");
   const [selectedPatterns, setSelectedPatterns] = useState<Record<string, boolean>>({});
@@ -155,6 +156,14 @@ export function ResearchEngineSection({
           value={focusHint}
           onChange={(e) => setFocusHint(e.target.value)}
         />
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-muted)", cursor: "pointer", alignSelf: "flex-start" }}>
+          <input
+            type="checkbox"
+            checked={rawCustomPrompt}
+            onChange={(e) => setRawCustomPrompt(e.target.checked)}
+          />
+          Raw Custom Prompt (skip Brain wrapper)
+        </label>
         <div className="btn-row" style={{ flexWrap: "wrap", gap: 6 }}>
           <button
             className="btn sm"
@@ -162,7 +171,10 @@ export function ResearchEngineSection({
             onClick={async () => {
               setBusy("s1-build");
               try {
-                const s = await apiSend<any>(`/api/brain/channels/${channelId}/research-sessions/gemini-prompt`, "POST", { focus_hint: focusHint.trim() });
+                const s = await apiSend<any>(`/api/brain/channels/${channelId}/research-sessions/gemini-prompt`, "POST", {
+                  focus_hint: focusHint.trim(),
+                  raw_custom_prompt: rawCustomPrompt,
+                });
                 await loadSessions();
                 setActiveId(s.id);
                 setGeminiJsonInput("");
@@ -188,6 +200,7 @@ export function ResearchEngineSection({
                 const res = await apiSend<any>(`/api/brain/channels/${channelId}/research-sessions/run-chained`, "POST", {
                   session_id: active?.id ?? null,
                   focus_hint: focusHint.trim(),
+                  raw_custom_prompt: rawCustomPrompt,
                 });
                 const sess = res.session;
                 await loadSessions();
@@ -220,6 +233,7 @@ export function ResearchEngineSection({
                 const res = await apiSend<any>(`/api/brain/channels/${channelId}/research-sessions/run-gemini`, "POST", {
                   session_id: active?.id ?? null,
                   focus_hint: focusHint.trim(),
+                  raw_custom_prompt: rawCustomPrompt,
                 });
                 const sess = res.session;
                 await loadSessions();
@@ -277,6 +291,7 @@ export function ResearchEngineSection({
                 const s = await apiSend<any>(`/api/brain/channels/${channelId}/research-sessions/save-gemini`, "POST", {
                   session_id: active?.id ?? null,
                   focus_hint: focusHint.trim(),
+                  raw_custom_prompt: rawCustomPrompt,
                   raw_json: geminiJsonInput.trim(),
                 });
                 await loadSessions();

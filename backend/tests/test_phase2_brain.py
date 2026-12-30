@@ -384,7 +384,7 @@ def test_per_task_account_and_fallback_routing_selection(phase2_env, monkeypatch
     # 3. Verify browser-run honors Channel Brain primary_account and switches to fallback + fallback_account on LIMIT_REACHED
     calls: list[tuple[str, str | None]] = []
 
-    def fake_claude(prompt_text: str, account_key: str | None = None) -> AdapterResult:
+    def fake_claude(prompt_text: str, account_key: str | None = None, expected_stage_contract: str | None = None) -> AdapterResult:
         calls.append(("claude", account_key))
         return AdapterResult(
             status="PAUSED_FOR_HUMAN",
@@ -393,7 +393,7 @@ def test_per_task_account_and_fallback_routing_selection(phase2_env, monkeypatch
             data={"account_key": account_key},
         )
 
-    def fake_gemini(prompt_text: str, account_key: str | None = None) -> AdapterResult:
+    def fake_gemini(prompt_text: str, account_key: str | None = None, expected_stage_contract: str | None = None) -> AdapterResult:
         calls.append(("gemini", account_key))
         if account_key == "primary":
             return AdapterResult(

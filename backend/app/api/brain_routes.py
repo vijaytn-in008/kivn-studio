@@ -1873,13 +1873,19 @@ def list_research_sessions(channel_id: int, db: Session = Depends(get_db)):
 
 class GeminiPromptReqIn(BaseModel):
     focus_hint: str = ""
+    raw_custom_prompt: bool = False
 
 
 @router.post("/channels/{channel_id}/research-sessions/gemini-prompt", status_code=201)
 def create_gemini_research_session(channel_id: int, payload: GeminiPromptReqIn, db: Session = Depends(get_db)):
     """Stage 1 — Build Gemini Deep Competitor Research prompt with published-topic exclusions."""
     try:
-        built = build_gemini_discovery_prompt(db, channel_id, focus_hint=payload.focus_hint)
+        built = build_gemini_discovery_prompt(
+            db,
+            channel_id,
+            focus_hint=payload.focus_hint,
+            raw_custom_prompt=payload.raw_custom_prompt,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     row = ResearchSession(
@@ -1897,6 +1903,7 @@ def create_gemini_research_session(channel_id: int, payload: GeminiPromptReqIn, 
 class SaveGeminiJsonIn(BaseModel):
     session_id: int | None = None
     focus_hint: str = ""
+    raw_custom_prompt: bool = False
     raw_json: str = Field(min_length=2)
 
 
@@ -1904,10 +1911,11 @@ class SaveGeminiJsonIn(BaseModel):
 def save_gemini_research_output(channel_id: int, payload: SaveGeminiJsonIn, db: Session = Depends(get_db)):
     """Save Gemini Stage 1 JSON and automatically build the Stage 2 ChatGPT Validation prompt."""
     from app.adapters.youtube_research.adapter import extract_json_payload
+    from app.ai_contract import normalize_gemini_discovery_payload
 
     get_or_seed_channel_brain(db, channel_id)
     try:
-        parsed = extract_json_payload(payload.raw_json)
+        parsed = normalize_gemini_discovery_payload(extract_json_payload(payload.raw_json))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=422, detail=f"Invalid Gemini research JSON: {exc}") from exc
 
@@ -1917,7 +1925,12 @@ def save_gemini_research_output(channel_id: int, payload: SaveGeminiJsonIn, db: 
         else None
     )
     if not row:
-        built_g = build_gemini_discovery_prompt(db, channel_id, focus_hint=payload.focus_hint)
+        built_g = build_gemini_discovery_prompt(
+            db,
+            channel_id,
+            focus_hint=payload.focus_hint,
+            raw_custom_prompt=payload.raw_custom_prompt,
+        )
         row = ResearchSession(
             channel_id=channel_id,
             focus_hint=built_g["niche_focus"],
@@ -1929,6 +1942,7 @@ def save_gemini_research_output(channel_id: int, payload: SaveGeminiJsonIn, db: 
 
     row.gemini_raw_json = payload.raw_json.strip()[:50000]
     row.gemini_parsed_json = parsed
+    flag_modified(row, "gemini_parsed_json")
     row.chatgpt_prompt = build_chatgpt_validation_prompt(db, channel_id, row.gemini_raw_json)["prompt"]
     row.push_status = row.push_status or "REVIEW_ONLY"
     db.commit()
@@ -2247,6 +2261,7 @@ def _get_or_create_research_session(
     *,
     session_id: int | None = None,
     focus_hint: str = "",
+    raw_custom_prompt: bool = False,
 ) -> ResearchSession:
     row = (
         db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
@@ -2257,7 +2272,12 @@ def _get_or_create_research_session(
         if focus_hint.strip() and not row.focus_hint:
             row.focus_hint = focus_hint.strip()
         return row
-    built = build_gemini_discovery_prompt(db, channel_id, focus_hint=focus_hint)
+    built = build_gemini_discovery_prompt(
+        db,
+        channel_id,
+        focus_hint=focus_hint,
+        raw_custom_prompt=raw_custom_prompt,
+    )
     row = ResearchSession(
         channel_id=channel_id,
         focus_hint=built["niche_focus"],
@@ -2283,6 +2303,7 @@ def _resolve_research_account(db: Session, channel_id: int, service_key: str) ->
 class RunResearchStageIn(BaseModel):
     session_id: int | None = None
     focus_hint: str = ""
+    raw_custom_prompt: bool = False
     gemini_account_key: str | None = None
     chatgpt_account_key: str | None = None
 
@@ -2291,26 +2312,52 @@ class RunResearchStageIn(BaseModel):
 def run_gemini_discovery_in_browser(channel_id: int, payload: RunResearchStageIn, db: Session = Depends(get_db)):
     """Stage 1: Push Gemini prompt to Gemini browser, wait for response, save JSON & auto-build ChatGPT prompt."""
     from app.adapters.gemini import adapter as gemini_adapter
-    from app.adapters.youtube_research.adapter import extract_json_payload
+    from app.ai_contract import (
+        ensure_outbound_json_contract,
+        normalize_gemini_discovery_payload,
+        validate_inbound_json_contract,
+    )
     from app.browser.runtime import AccountAccessDenied
 
-    row = _get_or_create_research_session(db, channel_id, session_id=payload.session_id, focus_hint=payload.focus_hint)
+    row = _get_or_create_research_session(
+        db,
+        channel_id,
+        session_id=payload.session_id,
+        focus_hint=payload.focus_hint,
+        raw_custom_prompt=payload.raw_custom_prompt,
+    )
     if payload.focus_hint.strip():
-        built_g = build_gemini_discovery_prompt(db, channel_id, focus_hint=payload.focus_hint)
+        built_g = build_gemini_discovery_prompt(
+            db,
+            channel_id,
+            focus_hint=payload.focus_hint,
+            raw_custom_prompt=payload.raw_custom_prompt,
+        )
         row.gemini_prompt = built_g["prompt"]
         row.focus_hint = built_g["niche_focus"]
     elif not (row.gemini_prompt or "").strip():
-        row.gemini_prompt = build_gemini_discovery_prompt(db, channel_id, focus_hint=row.focus_hint)["prompt"]
+        row.gemini_prompt = build_gemini_discovery_prompt(
+            db,
+            channel_id,
+            focus_hint=row.focus_hint,
+            raw_custom_prompt=payload.raw_custom_prompt,
+        )["prompt"]
+    else:
+        row.gemini_prompt = ensure_outbound_json_contract(row.gemini_prompt, "gemini_discovery")
     db.commit()
     db.refresh(row)
 
     acct = (payload.gemini_account_key or "").strip() or _resolve_research_account(db, channel_id, "gemini")
     try:
-        res = gemini_adapter.run_prompt(row.gemini_prompt, account_key=acct)
+        res = gemini_adapter.run_prompt(
+            row.gemini_prompt,
+            account_key=acct,
+            expected_stage_contract="gemini_discovery",
+        )
     except AccountAccessDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    raw_text = str((res.data or {}).get("response_text") or (res.data or {}).get("output_text") or "").strip()
+    raw_text = str((res.data or {}).get("response_text") or (res.data or {}).get("raw_text") or (res.data or {}).get("output_text") or "").strip()
     if res.status != "SUCCEEDED" and not raw_text:
         return {
             "status": res.status,
@@ -2323,24 +2370,30 @@ def run_gemini_discovery_in_browser(channel_id: int, payload: RunResearchStageIn
         }
 
     row.gemini_raw_json = raw_text[:50000]
-    parse_ok = False
-    parse_note = ""
-    try:
-        row.gemini_parsed_json = extract_json_payload(raw_text)
+    val = validate_inbound_json_contract(raw_text, "gemini_discovery")
+    parse_ok = bool(res.status == "SUCCEEDED" and val["ok"] and isinstance(val.get("parsed"), dict))
+    parse_note = "" if val["ok"] else f" ({val.get('detail') or val.get('error_code')})"
+    if isinstance(val.get("parsed"), dict):
+        row.gemini_parsed_json = normalize_gemini_discovery_payload(val["parsed"])
         flag_modified(row, "gemini_parsed_json")
-        parse_ok = True
-    except Exception as exc:  # noqa: BLE001
-        parse_note = f" (Incomplete/invalid JSON from Gemini: {exc})"
     row.chatgpt_prompt = build_chatgpt_validation_prompt(db, channel_id, row.gemini_raw_json)["prompt"]
     row.push_status = "REVIEW_ONLY"
     db.add(AgentLog(level="WARNING" if not parse_ok else "INFO", adapter="research_session_gemini", message=f"Stage 1 Gemini finished for ResearchSession #{row.id}.{parse_note}"))
     db.commit()
     db.refresh(row)
     if not parse_ok:
+        pr = res.pause_reason if res.status != "SUCCEEDED" else (
+            "SCHEMA_MISMATCH" if val.get("error_code") == "MISSING_KEYS" else "INCOMPLETE_JSON"
+        )
         return {
             "status": "PAUSED_FOR_HUMAN",
-            "pause_reason": "INCOMPLETE_JSON",
-            "message": f"Gemini output looks incomplete or still streaming — wait for Gemini to finish, then click 'Extract Gemini Tab' and 'Build ChatGPT Validator'.{parse_note}",
+            "pause_reason": pr,
+            "error_code": val.get("error_code"),
+            "missing_keys": list(val.get("missing_keys") or []),
+            "message": f"Gemini output did not satisfy the strict discovery JSON contract — raw output saved.{parse_note}",
+            "external_url": res.external_url,
+            "screenshot_path": res.screenshot_path,
+            "data": {**(res.data or {}), "raw_text": raw_text, "missing_keys": list(val.get("missing_keys") or []), "error_code": val.get("error_code")},
             "session": _serialize_research_session(row),
         }
     return {
@@ -2360,7 +2413,7 @@ def run_chatgpt_validation_in_browser(
 ):
     """Stage 2: Push ChatGPT validator prompt to ChatGPT browser and save REVIEW_ONLY validated JSON."""
     from app.adapters.chatgpt import adapter as chatgpt_adapter
-    from app.adapters.youtube_research.adapter import extract_json_payload
+    from app.ai_contract import ensure_outbound_json_contract, validate_inbound_json_contract
     from app.browser.runtime import AccountAccessDenied
 
     row = db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
@@ -2370,15 +2423,21 @@ def run_chatgpt_validation_in_browser(
         raise HTTPException(status_code=400, detail="Run or paste Gemini Stage 1 output first.")
     if not (row.chatgpt_prompt or "").strip():
         row.chatgpt_prompt = build_chatgpt_validation_prompt(db, channel_id, row.gemini_raw_json)["prompt"]
-        db.commit()
+    else:
+        row.chatgpt_prompt = ensure_outbound_json_contract(row.chatgpt_prompt, "chatgpt_validation")
+    db.commit()
 
     acct = (payload.chatgpt_account_key or "").strip() or _resolve_research_account(db, channel_id, "chatgpt")
     try:
-        res = chatgpt_adapter.run_prompt(row.chatgpt_prompt, account_key=acct)
+        res = chatgpt_adapter.run_prompt(
+            row.chatgpt_prompt,
+            account_key=acct,
+            expected_stage_contract="chatgpt_validation",
+        )
     except AccountAccessDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    raw_text = str((res.data or {}).get("response_text") or (res.data or {}).get("output_text") or "").strip()
+    raw_text = str((res.data or {}).get("response_text") or (res.data or {}).get("raw_text") or (res.data or {}).get("output_text") or "").strip()
     if res.status != "SUCCEEDED" and not raw_text:
         return {
             "status": res.status,
@@ -2391,14 +2450,12 @@ def run_chatgpt_validation_in_browser(
         }
 
     row.chatgpt_raw_json = raw_text[:50000]
-    parse_ok = False
-    parse_note = ""
-    try:
-        row.chatgpt_validated_json = _normalize_chatgpt_validation(extract_json_payload(raw_text))
+    val = validate_inbound_json_contract(raw_text, "chatgpt_validation")
+    parse_ok = bool(res.status == "SUCCEEDED" and val["ok"] and isinstance(val.get("parsed"), dict))
+    parse_note = "" if val["ok"] else f" ({val.get('detail') or val.get('error_code')})"
+    if isinstance(val.get("parsed"), dict):
+        row.chatgpt_validated_json = _normalize_chatgpt_validation(val["parsed"])
         flag_modified(row, "chatgpt_validated_json")
-        parse_ok = True
-    except Exception as exc:  # noqa: BLE001
-        parse_note = f" (Saved raw output; JSON parse note: {exc})"
     row.push_status = "REVIEW_ONLY"
     db.add(
         AgentLog(
@@ -2410,17 +2467,22 @@ def run_chatgpt_validation_in_browser(
     db.commit()
     db.refresh(row)
     if not parse_ok:
+        pr = res.pause_reason if res.status != "SUCCEEDED" else (
+            "SCHEMA_MISMATCH" if val.get("error_code") == "MISSING_KEYS" else "INCOMPLETE_JSON"
+        )
         return {
             "status": "PAUSED_FOR_HUMAN",
-            "pause_reason": "INCOMPLETE_JSON",
+            "pause_reason": pr,
+            "error_code": val.get("error_code"),
+            "missing_keys": list(val.get("missing_keys") or []),
             "message": (
-                "ChatGPT did not return complete valid JSON yet — raw output was saved. "
+                "ChatGPT did not return valid contract JSON — raw output was saved. "
                 "Wait for ChatGPT to finish, click 'Extract ChatGPT Tab', or paste the JSON manually."
                 f"{parse_note}"
             ),
             "external_url": res.external_url,
             "screenshot_path": res.screenshot_path,
-            "data": res.data or {},
+            "data": {**(res.data or {}), "raw_text": raw_text, "missing_keys": list(val.get("missing_keys") or []), "error_code": val.get("error_code")},
             "session": _serialize_research_session(row),
         }
     return {

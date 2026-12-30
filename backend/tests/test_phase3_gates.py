@@ -249,7 +249,12 @@ def test_claude_packet_auto_repair_retry_ref_upload_diagram_card_and_chatgpt_thu
     call_log: list[tuple[str, list[str] | None]] = []
     valid_json_str = json.dumps(_valid_packet_dict())
 
-    def fake_claude_run(prompt_text: str, account_key: str | None = None, reference_image_paths: list[str] | None = None):
+    def fake_claude_run(
+        prompt_text: str,
+        account_key: str | None = None,
+        reference_image_paths: list[str] | None = None,
+        expected_stage_contract: str | None = None,
+    ):
         call_log.append((prompt_text[:45], reference_image_paths))
         if len(call_log) == 1:
             # First response deliberately broken JSON (fails schema -> triggers 1 automatic repair attempt!)

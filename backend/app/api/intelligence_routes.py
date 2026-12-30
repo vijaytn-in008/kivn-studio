@@ -193,6 +193,7 @@ class BrowserRunIn(BaseModel):
     project_id: int | None = None
     channel_id: int | None = None
     stage: str | None = None  # research | creative | script | visual | thumbnail | seo
+    expected_stage_contract: str | None = None
     auto_fallback: bool = True
     attach_approved_refs: bool = True
     reference_image_paths: list[str] | None = None
@@ -517,11 +518,13 @@ def generate_creative_prompt(payload: CreativePromptIn, db: Session = Depends(ge
         target_duration_sec=payload.target_duration_sec,
         concept_count=payload.concept_count,
     )
+    from app.ai_contract import ensure_outbound_json_contract
     from app.brain_service import format_already_covered_exclusion_block
 
     exclusion_block = format_already_covered_exclusion_block(db, channel.id)
     if exclusion_block:
         prompt = f"{exclusion_block}\n\n{prompt}"
+    prompt = ensure_outbound_json_contract(prompt, "creative_director_ideas")
     return {"prompt": prompt, "research_count": len(records), "target_service": "chatgpt"}
 
 
@@ -1146,13 +1149,33 @@ def run_browser_intelligence_task(payload: BrowserRunIn, db: Session = Depends(g
     db.commit()
     db.refresh(task)
 
+    from app.ai_contract import ensure_outbound_json_contract
+
+    stage_contract_map = {
+        "creative": "creative_director_ideas",
+        "script": "claude_production_packet",
+        "seo": "seo_package",
+    }
+    expected_contract = (
+        payload.expected_stage_contract.strip()
+        if (payload.expected_stage_contract and payload.expected_stage_contract.strip())
+        else stage_contract_map.get((payload.stage or "").strip().lower())
+    )
+    outbound_prompt = (
+        ensure_outbound_json_contract(payload.prompt_text, expected_contract)
+        if expected_contract
+        else payload.prompt_text
+    )
+
     primary_denied: Exception | None = None
     res = None
     try:
         call_kwargs: dict[str, Any] = {"account_key": primary_account}
         if ref_paths:
             call_kwargs["reference_image_paths"] = ref_paths
-        res = adapters[payload.service_key](payload.prompt_text, **call_kwargs)
+        if expected_contract:
+            call_kwargs["expected_stage_contract"] = expected_contract
+        res = adapters[payload.service_key](outbound_prompt, **call_kwargs)
     except AccountAccessDenied as exc:
         if not (payload.auto_fallback and (fallback_services or fallback_account)):
             task.status = "FAILED"
@@ -1220,7 +1243,9 @@ def run_browser_intelligence_task(payload: BrowserRunIn, db: Session = Depends(g
                 fb_kwargs: dict[str, Any] = {"account_key": alt_account}
                 if ref_paths:
                     fb_kwargs["reference_image_paths"] = ref_paths
-                alt_res = adapters[alt_service](payload.prompt_text, **fb_kwargs)
+                if expected_contract:
+                    fb_kwargs["expected_stage_contract"] = expected_contract
+                alt_res = adapters[alt_service](outbound_prompt, **fb_kwargs)
             except AccountAccessDenied:
                 fallback_attempts_tried.append({"service": alt_service, "account": alt_account, "status": "ACCESS_DENIED"})
                 continue

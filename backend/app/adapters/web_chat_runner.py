@@ -18,6 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters.base import AdapterResult
+from app.ai_contract import (
+    build_in_chat_json_repair_prompt,
+    extract_last_non_placeholder_json,
+    looks_like_placeholder_template,
+    validate_inbound_json_contract,
+)
 from app.browser.health import SERVICES, inspect_page_state
 from app.browser.runtime import browser_runtime
 
@@ -269,18 +275,7 @@ def _read_text_from_frame(frame: Any, selectors: list[str]) -> str:
 
 def _looks_like_placeholder_template(text: str) -> bool:
     """Reject raw prompt schema examples or echoed user prompt bubbles."""
-    t = (text or "").strip()
-    if not t:
-        return True
-    if '"objective": "..."' in t and '"hook": "..."' in t:
-        return True
-    if '"concepts"' in t and '"recommended_title": "..."' in t:
-        return True
-    if t.startswith("You are the ") or t.startswith("Role: Research Agent") or t.startswith("You said:\n"):
-        return True
-    if "### STRICT RULES" in t and '"body_markdown": "Readable full script' in t:
-        return True
-    return False
+    return looks_like_placeholder_template(text)
 
 
 def _clean_extracted_text(text: str) -> str:
@@ -293,49 +288,7 @@ def _clean_extracted_text(text: str) -> str:
 
 def _extract_last_non_placeholder_json(blob: str) -> str:
     """Scan page text for balanced top-level JSON objects, skipping prompt schema templates."""
-    if not blob or "{" not in blob:
-        return ""
-    candidates: list[str] = []
-    n = len(blob)
-    i = 0
-    while i < n:
-        if blob[i] != "{":
-            i += 1
-            continue
-        depth = 0
-        in_str = False
-        esc = False
-        j = i
-        while j < n:
-            ch = blob[j]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        cand = blob[i : j + 1].strip()
-                        if len(cand) >= 40 and not _looks_like_placeholder_template(cand):
-                            try:
-                                parsed = json.loads(cand)
-                                if isinstance(parsed, dict) and parsed:
-                                    candidates.append(cand)
-                            except json.JSONDecodeError:
-                                pass
-                        i = j
-                        break
-            j += 1
-        i += 1
-    return candidates[-1] if candidates else ""
+    return extract_last_non_placeholder_json(blob)
 
 
 LIMIT_REACHED_HINTS = (
@@ -805,6 +758,107 @@ def _attach_reference_images(page: Any, cfg: dict[str, Any], reference_image_pat
     return list(rep.get("attached") or [])
 
 
+def _poll_for_chat_response(
+    page: Any,
+    cfg: dict[str, Any],
+    account: Any,
+    service_key: str,
+    spec: Any,
+    *,
+    prev_text: str,
+    wait_sec: int,
+    adaptive: dict[str, int],
+    phase_label: str = "waiting_output",
+    message_prefix: str = "Waiting for",
+) -> dict[str, Any]:
+    """Poll the active chat tab until generation finishes, stops, hits a limit/error, or times out."""
+    deadline = time.time() + wait_sec
+    grace_count = 0
+    max_graces = 2
+    latest = ""
+    stable_hits = 0
+    _set_run_state(
+        phase=phase_label,
+        message=f"{message_prefix} {spec.display_name} response (adaptive timeout: {wait_sec}s)...",
+    )
+    if _sleep_interruptible(2.5):
+        return {"outcome": "STOPPED", "latest": latest, "still_generating": False}
+
+    while True:
+        if _stop_event.is_set():
+            return {"outcome": "STOPPED", "latest": latest, "still_generating": True}
+        now = time.time()
+        generating = _is_generating(page, cfg.get("generating_selectors", []))
+        if now >= deadline:
+            if (generating or (latest and latest != prev_text)) and grace_count < max_graces:
+                grace_count += 1
+                deadline = now + 60.0
+                _set_run_state(
+                    phase=phase_label,
+                    message=f"{spec.display_name} already started answering — extending wait (+60s, grace {grace_count}/{max_graces})...",
+                )
+            else:
+                break
+
+        current = _latest_response_text(page, cfg.get("response_selectors", []))
+        if (not current or current == prev_text) and not generating and not latest:
+            for alert_sel in ("[role='alert']", "[role='dialog']"):
+                try:
+                    aloc = page.locator(alert_sel)
+                    acount = min(aloc.count(), 3)
+                    for aidx in range(acount):
+                        atxt = (aloc.nth(aidx).inner_text(timeout=400) or "").strip()
+                        aerr = _detect_limit_or_error(atxt)
+                        if aerr:
+                            burst = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
+                            return {
+                                "outcome": "ALERT_ERROR",
+                                "error_kind": aerr,
+                                "error_text": atxt,
+                                "burst": burst,
+                                "latest": atxt,
+                                "still_generating": False,
+                            }
+                except Exception:  # noqa: BLE001
+                    continue
+        if current and current != prev_text:
+            err_kind = _detect_limit_or_error(current)
+            if err_kind and not generating:
+                burst = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
+                return {
+                    "outcome": "ALERT_ERROR",
+                    "error_kind": err_kind,
+                    "error_text": current,
+                    "burst": burst,
+                    "latest": current,
+                    "still_generating": False,
+                }
+            stripped = current.strip()
+            has_json_open = "{" in stripped
+            unbalanced_json = has_json_open and (stripped.count("{") > stripped.count("}"))
+            looks_incomplete_json = unbalanced_json or (stripped.startswith("{") and not stripped.endswith("}"))
+            needed_stable = 10 if looks_incomplete_json else 2
+            if current == latest and not generating:
+                stable_hits += 1
+                if stable_hits >= needed_stable:
+                    break
+            else:
+                latest = current
+                stable_hits = 0
+                _set_run_state(phase="receiving", message=f"Receiving response from {spec.display_name} ({len(current)} chars)...")
+        if _sleep_interruptible(1.2):
+            return {"outcome": "STOPPED", "latest": latest, "still_generating": generating}
+
+    # Final extraction pass: click Gemini's Code tab if a Tree|Code widget rendered
+    if latest and service_key == "gemini":
+        code_text = _latest_response_text(page, cfg.get("response_selectors", []), switch_to_code_tab=True)
+        if code_text and ("{" in code_text or len(code_text) >= len(latest)):
+            latest = code_text
+
+    still_generating = _is_generating(page, cfg.get("generating_selectors", []))
+    return {"outcome": "DONE", "latest": latest, "still_generating": still_generating}
+
+
 def run_web_chat_prompt(
     *,
     service_key: str,
@@ -814,12 +868,14 @@ def run_web_chat_prompt(
     max_wait_sec: int | None = None,
     new_chat: bool = True,
     reference_image_paths: list[str] | None = None,
+    expected_stage_contract: str | None = None,
 ) -> AdapterResult:
     """Submit a prompt to ChatGPT/Gemini/Claude inside the routed persistent Chromium profile.
 
     Includes adaptive upload/response timeouts scaled by attachment count & prompt size,
     rapid pre-fallback screenshot burst, live-streaming grace protection, limit detection,
-    interruptible Stop support, and balanced JSON extraction.
+    interruptible Stop support, balanced JSON extraction, and optional **max-1** same-tab
+    JSON repair (never triggered on rate-limit/quota pauses or active streaming).
     """
     spec = SERVICES[service_key]
     cfg = _load_selectors(adapter_dir)
@@ -955,107 +1011,45 @@ def run_web_chat_prompt(
 
         browser_runtime._record_account_activity(account.account_key)  # noqa: SLF001
 
-        deadline = time.time() + effective_wait_sec
-        grace_count = 0
-        max_graces = 2
-        latest = ""
-        stable_hits = 0
-        _set_run_state(
-            phase="waiting_output",
-            message=f"Waiting for {spec.display_name} response (adaptive timeout: {effective_wait_sec}s)...",
+        poll = _poll_for_chat_response(
+            page,
+            cfg,
+            account,
+            service_key,
+            spec,
+            prev_text=prev_text,
+            wait_sec=effective_wait_sec,
+            adaptive=adaptive,
+            phase_label="waiting_output",
+            message_prefix="Waiting for",
         )
-        if _sleep_interruptible(2.5):
-            return _paused("STOPPED_BY_USER", "Stopped by user while waiting for output. Click Extract Open Tab if it finished.", page)
+        if poll["outcome"] == "STOPPED":
+            latest_s = str(poll.get("latest") or "")
+            return _paused(
+                "STOPPED_BY_USER",
+                f"Stopped by user while waiting for {spec.display_name}. You can Rerun, Extract Open Tab, or paste manually.",
+                page,
+                {"response_text": latest_s, "started_streaming": bool(latest_s and latest_s != prev_text)} if latest_s else None,
+            )
+        if poll["outcome"] == "ALERT_ERROR":
+            err_kind = str(poll["error_kind"])
+            err_txt = str(poll["error_text"])
+            burst = list(poll.get("burst") or [])
+            return _paused(
+                err_kind,
+                f"{spec.display_name} reported {err_kind}: '{err_txt[:160]}'. Switching to fallback if enabled.",
+                page,
+                {
+                    "response_text": err_txt,
+                    "pre_fallback_screenshots": burst,
+                    "started_streaming": False,
+                    "adaptive_timeouts": adaptive,
+                },
+            )
 
-        while True:
-            if _stop_event.is_set():
-                return _paused(
-                    "STOPPED_BY_USER",
-                    f"Stopped by user while waiting for {spec.display_name}. You can Rerun, Extract Open Tab, or paste manually.",
-                    page,
-                    {"response_text": latest, "started_streaming": bool(latest and latest != prev_text)} if latest else None,
-                )
-            now = time.time()
-            generating = _is_generating(page, cfg.get("generating_selectors", []))
-            if now >= deadline:
-                if (generating or (latest and latest != prev_text)) and grace_count < max_graces:
-                    grace_count += 1
-                    deadline = now + 60.0
-                    _set_run_state(
-                        phase="waiting_output",
-                        message=f"{spec.display_name} already started answering — extending wait (+60s, grace {grace_count}/{max_graces})...",
-                    )
-                else:
-                    break
-
-            current = _latest_response_text(page, cfg.get("response_selectors", []))
-            if (not current or current == prev_text) and not generating and not latest:
-                # Check toast/modal alerts for quota/limit errors that render outside assistant bubbles
-                for alert_sel in ("[role='alert']", "[role='dialog']"):
-                    try:
-                        aloc = page.locator(alert_sel)
-                        acount = min(aloc.count(), 3)
-                        for aidx in range(acount):
-                            atxt = (aloc.nth(aidx).inner_text(timeout=400) or "").strip()
-                            aerr = _detect_limit_or_error(atxt)
-                            if aerr:
-                                burst = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
-                                return _paused(
-                                    aerr,
-                                    f"{spec.display_name} reported {aerr}: '{atxt[:160]}'. Switching to fallback if enabled.",
-                                    page,
-                                    {
-                                        "response_text": atxt,
-                                        "pre_fallback_screenshots": burst,
-                                        "started_streaming": False,
-                                        "adaptive_timeouts": adaptive,
-                                    },
-                                )
-                    except Exception:  # noqa: BLE001
-                        continue
-            if current and current != prev_text:
-                err_kind = _detect_limit_or_error(current)
-                if err_kind and not generating:
-                    burst = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
-                    return _paused(
-                        err_kind,
-                        f"{spec.display_name} reported {err_kind}: '{current[:160]}'. Switching to fallback if enabled.",
-                        page,
-                        {
-                            "response_text": current,
-                            "pre_fallback_screenshots": burst,
-                            "started_streaming": False,
-                        },
-                    )
-                stripped = current.strip()
-                has_json_open = "{" in stripped
-                unbalanced_json = has_json_open and (stripped.count("{") > stripped.count("}"))
-                looks_incomplete_json = unbalanced_json or (stripped.startswith("{") and not stripped.endswith("}"))
-                needed_stable = 10 if looks_incomplete_json else 2
-                if current == latest and not generating:
-                    stable_hits += 1
-                    if stable_hits >= needed_stable:
-                        break
-                else:
-                    latest = current
-                    stable_hits = 0
-                    _set_run_state(phase="receiving", message=f"Receiving response from {spec.display_name} ({len(current)} chars)...")
-            if _sleep_interruptible(1.2):
-                return _paused(
-                    "STOPPED_BY_USER",
-                    f"Stopped by user while waiting for {spec.display_name}. Click Extract Open Tab if it finished.",
-                    page,
-                    {"response_text": latest, "started_streaming": bool(latest and latest != prev_text)} if latest else None,
-                )
-
-        # Final extraction pass: click Gemini's Code tab if a Tree|Code widget rendered
-        if latest and service_key == "gemini":
-            code_text = _latest_response_text(page, cfg.get("response_selectors", []), switch_to_code_tab=True)
-            if code_text and ("{" in code_text or len(code_text) >= len(latest)):
-                latest = code_text
-
-        still_generating = _is_generating(page, cfg.get("generating_selectors", []))
-        stripped_latest = (latest or "").strip()
+        latest = str(poll.get("latest") or "")
+        still_generating = bool(poll.get("still_generating"))
+        stripped_latest = latest.strip()
         has_unbalanced_json = "{" in stripped_latest and stripped_latest.count("{") > stripped_latest.count("}")
         if not latest or latest == prev_text or (still_generating and has_unbalanced_json):
             burst_shots = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
@@ -1081,18 +1075,131 @@ def run_web_chat_prompt(
                 },
             )
 
+        # Unified inbound contract check + strictly max-1 same-tab repair
+        # Edge-case guard: NEVER trigger repair on rate-limit/quota errors or while still streaming.
+        repair_attempted = False
+        contract_val: dict[str, Any] | None = None
+        if expected_stage_contract:
+            contract_val = validate_inbound_json_contract(latest, expected_stage_contract)
+            can_repair_once = (
+                not contract_val["ok"]
+                and not still_generating
+                and not _detect_limit_or_error(latest)
+                and not _stop_event.is_set()
+            )
+            if can_repair_once:
+                repair_prompt = build_in_chat_json_repair_prompt(expected_stage_contract, contract_val)
+                repair_inp = _find_visible(page, cfg.get("input_selectors", []), timeout_ms=2000)
+                if repair_inp is not None and _type_prompt_safely(page, repair_inp, repair_prompt):
+                    repair_prev = latest
+                    sent_rep, stopped_rep = _wait_and_click_send(
+                        page,
+                        cfg,
+                        repair_inp,
+                        repair_prompt,
+                        had_attachments=False,
+                    )
+                    if stopped_rep:
+                        return _paused(
+                            "STOPPED_BY_USER",
+                            "Stopped by user before JSON repair prompt was sent.",
+                            page,
+                            {"response_text": latest, "raw_text": latest, "json_repair_attempted": True},
+                        )
+                    if sent_rep:
+                        repair_attempted = True
+                        rep_poll = _poll_for_chat_response(
+                            page,
+                            cfg,
+                            account,
+                            service_key,
+                            spec,
+                            prev_text=repair_prev,
+                            wait_sec=min(effective_wait_sec, 120),
+                            adaptive=adaptive,
+                            phase_label="repairing_json",
+                            message_prefix="Repairing JSON in",
+                        )
+                        if rep_poll["outcome"] == "ALERT_ERROR":
+                            err_kind = str(rep_poll["error_kind"])
+                            err_txt = str(rep_poll["error_text"])
+                            return _paused(
+                                err_kind,
+                                f"{spec.display_name} reported {err_kind} during JSON repair: '{err_txt[:160]}'.",
+                                page,
+                                {
+                                    "response_text": latest,
+                                    "raw_text": latest,
+                                    "json_repair_attempted": True,
+                                    "pre_fallback_screenshots": list(rep_poll.get("burst") or []),
+                                    "started_streaming": False,
+                                },
+                            )
+                        if rep_poll["outcome"] == "DONE":
+                            rep_latest = str(rep_poll.get("latest") or "").strip()
+                            if rep_latest and rep_latest != repair_prev:
+                                latest = rep_latest
+                                contract_val = validate_inbound_json_contract(latest, expected_stage_contract)
+                            elif rep_poll.get("still_generating"):
+                                return _paused(
+                                    "INCOMPLETE_JSON",
+                                    f"{spec.display_name} is still streaming the JSON repair reply. Wait, then click Extract Open Tab.",
+                                    page,
+                                    {
+                                        "response_text": rep_latest or latest,
+                                        "raw_text": rep_latest or latest,
+                                        "started_streaming": True,
+                                        "json_repair_attempted": True,
+                                        "error_code": contract_val.get("error_code"),
+                                        "missing_keys": list(contract_val.get("missing_keys") or []),
+                                    },
+                                )
+
+            if not contract_val["ok"]:
+                pause_reason = (
+                    "SCHEMA_MISMATCH"
+                    if contract_val.get("error_code") == "MISSING_KEYS"
+                    else "INCOMPLETE_JSON"
+                )
+                miss = list(contract_val.get("missing_keys") or [])
+                return _paused(
+                    pause_reason,
+                    (
+                        f"{spec.display_name} did not return valid contract JSON for '{expected_stage_contract}'"
+                        + (" after 1 same-tab repair attempt" if repair_attempted else "")
+                        + f": {contract_val.get('detail', pause_reason)}"
+                    ),
+                    page,
+                    {
+                        "response_text": latest,
+                        "raw_text": latest,
+                        "error_code": contract_val.get("error_code"),
+                        "missing_keys": miss,
+                        "json_repair_attempted": repair_attempted,
+                        "contract_validation": contract_val,
+                        "adaptive_timeouts": adaptive,
+                    },
+                )
+
         shot = browser_runtime._save_screenshot(page, account.account_key, service_key)  # noqa: SLF001
+        ok_data: dict[str, Any] = {
+            "account_key": account.account_key,
+            "response_text": latest,
+            "attached_files": attached_files,
+            "adaptive_timeouts": adaptive,
+        }
+        if expected_stage_contract:
+            ok_data["json_repair_attempted"] = repair_attempted
+            ok_data["contract_validation"] = contract_val
         return AdapterResult(
             status="SUCCEEDED",
-            message=f"Extracted response from {spec.display_name} ({account.display_name}).",
+            message=(
+                f"Extracted response from {spec.display_name} ({account.display_name})"
+                + (" after 1 same-tab JSON repair." if repair_attempted else ".")
+            ),
             external_url=page.url,
             screenshot_path=shot,
-            data={
-                "account_key": account.account_key,
-                "response_text": latest,
-                "attached_files": attached_files,
-                "adaptive_timeouts": adaptive,
-            },
+            data=ok_data,
         )
 
     try:
