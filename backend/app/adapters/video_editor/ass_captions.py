@@ -150,6 +150,44 @@ def generate_monochrome_ass_captions(
     return out_ass_path
 
 
+import re as _re
+
+
+def format_hud_short_title(title: str, max_chars: int = 24) -> str:
+    """Trim HUD exercise title cleanly at word boundaries to <= max_chars (never adds '...')."""
+    clean = _re.sub(r"\s+", " ", (title or "Channel Drill").strip())
+    if len(clean) <= max_chars:
+        return clean
+    words = clean.split(" ")
+    acc: list[str] = []
+    for w in words:
+        cand = " ".join(acc + [w])
+        if len(cand) > max_chars:
+            break
+        acc.append(w)
+    return " ".join(acc) if acc else clean[:max_chars].rstrip()
+
+
+def format_hud_level_tempo_badge(raw_tempo: str, level: str = "L1") -> str:
+    """Bind HUD subtitle strictly to `level + tempo` — strip internal freeze/hold notes."""
+    txt = (raw_tempo or "").strip().upper()
+    # Remove parenthetical/internal notes (e.g., "HOLD 0.4s FREEZE", "PAUSE AT TOP")
+    txt = _re.sub(r"\([^)]*\)", "", txt)
+    txt = _re.sub(r"\b(?:FREEZE|INTERNAL|TIMING|CLIP|BUFFER|FRAME)\b[^·,|]*", "", txt)
+    txt = _re.sub(r"\s+", " ", txt).strip(" ·,|-")
+    # Match clean compact patterns like "L1 · 2-1-1 TEMPO" or "2S HOLD"
+    m_lvl = _re.search(r"\bL\d+\b", txt)
+    lvl_tok = m_lvl.group(0) if m_lvl else (level or "L1").upper()
+    m_tempo = _re.search(r"\b(\d-\d-\d(?:-\d)?\s*TEMPO|\d+(?:\.\d+)?\s*S(?:EC)?\s*HOLD|\d-\d-\d(?:-\d)?)\b", txt)
+    if m_tempo:
+        tempo_tok = _re.sub(r"\s+", " ", m_tempo.group(1)).replace("SEC HOLD", "s HOLD").replace("S HOLD", "s HOLD")
+        return f"{lvl_tok} · {tempo_tok}"[:28]
+    if txt.startswith(f"{lvl_tok} ·"):
+        return txt[:28]
+    cleaned = txt.replace(lvl_tok, "").strip(" ·,|-")
+    return f"{lvl_tok} · {cleaned}"[:28] if cleaned else f"{lvl_tok} · 2-1-1 TEMPO"
+
+
 def render_hud_overlay_png(
     out_png: Path,
     *,
@@ -187,13 +225,14 @@ def render_hud_overlay_png(
     # Reserve right side for optional channel watermark logo so text & badge never overlap it
     text_x = pad_x + 28
     max_text_w = max(200, (width - pad_x - 165) - text_x)
-    title_clean = (exercise_title or "Channel Drill").strip()
-    while len(title_clean) > 8 and draw.textbbox((0, 0), title_clean, font=serif_font)[2] > max_text_w:
-        title_clean = title_clean[:-2].rstrip() + "…"
+    title_clean = format_hud_short_title(exercise_title, max_chars=24)
+    # Trim cleanly on word boundary if font rendering exceeds pixel box (never append '...')
+    while len(title_clean) > 6 and " " in title_clean and draw.textbbox((0, 0), title_clean, font=serif_font)[2] > max_text_w:
+        title_clean = title_clean.rsplit(" ", 1)[0].rstrip()
     draw.text((text_x, pad_y + 20), title_clean, font=serif_font, fill=title_rgba)
 
     if badge_text.strip():
-        pill_txt = badge_text.strip().upper()[:28]
+        pill_txt = format_hud_level_tempo_badge(badge_text)
         bbox = draw.textbbox((0, 0), pill_txt, font=mono_font)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]

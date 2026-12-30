@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -48,12 +49,24 @@ class Settings(BaseSettings):
 
     creatoros_host: str = "127.0.0.1"
     creatoros_port: int = 8000
-    creatoros_data_dir: str = "./storage"
-    creatoros_db_path: str = "./storage/db/creatoros.sqlite"
-    creatoros_log_dir: str = "./storage/logs"
+    creatoros_data_dir: str = Field(
+        default="./storage",
+        validation_alias=AliasChoices("KIVN_DATA_DIR", "KIVN_STORAGE_DIR", "CREATOROS_DATA_DIR"),
+    )
+    creatoros_db_path: str = Field(
+        default="./storage/db/creatoros.sqlite",
+        validation_alias=AliasChoices("KIVN_DB_PATH", "CREATOROS_DB_PATH"),
+    )
+    creatoros_log_dir: str = Field(
+        default="./storage/logs",
+        validation_alias=AliasChoices("KIVN_LOG_DIR", "CREATOROS_LOG_DIR"),
+    )
 
     # Persistent authenticated browser settings (NO API keys required)
-    browser_profile_dir: str = "./storage/browser_profiles/creatoros_chrome"
+    browser_profile_dir: str = Field(
+        default="./storage/browser_profiles/creatoros_chrome",
+        validation_alias=AliasChoices("KIVN_BROWSER_PROFILE_DIR", "BROWSER_PROFILE_DIR"),
+    )
     browser_headless: bool = False
     browser_executable_path: str = ""
     browser_max_idle_tabs: int = 2

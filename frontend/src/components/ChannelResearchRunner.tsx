@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { Brain, Copy, Play, RefreshCw, Sparkles, Square } from "lucide-react";
+import { Brain, Copy, Play, RefreshCw, Sparkles, Square, Upload } from "lucide-react";
 import { apiGet, apiSend } from "../api";
 
 export type ResearchModeKey =
+  | "topic_discovery"
+  | "competitor_teardown"
   | "viral_and_competitor"
   | "viral_only"
   | "channel_brain"
@@ -29,14 +31,18 @@ export function ChannelResearchRunner({
   onNotice: NotifyFn;
 }) {
   const [topic, setTopic] = useState("");
-  const [mode, setMode] = useState<ResearchModeKey>("viral_and_competitor");
+  const [mode, setMode] = useState<ResearchModeKey>("topic_discovery");
   const [videoFormat, setVideoFormat] = useState<"short" | "long">("short");
   const [ideaCount, setIdeaCount] = useState(10);
   const [service, setService] = useState<"gemini" | "chatgpt" | "claude">("gemini");
   const [attachRefs, setAttachRefs] = useState(true);
+  const [seedAfterReview, setSeedAfterReview] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [responseText, setResponseText] = useState("");
   const [summary, setSummary] = useState<{ headline: string; bullets: string[]; verdict?: string | null } | null>(null);
+  const [selectedLines, setSelectedLines] = useState<Record<number, boolean>>({});
+  const [confirmPushOpen, setConfirmPushOpen] = useState(false);
+  const [referenceOnlySaved, setReferenceOnlySaved] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [runStatus, setRunStatus] = useState<{ running?: boolean; phase?: string; message?: string; elapsed_sec?: number } | null>(null);
   const [pausedInfo, setPausedInfo] = useState<{ reason: string; message: string } | null>(null);
@@ -96,7 +102,7 @@ export function ChannelResearchRunner({
   };
 
   const svcLabel = service === "gemini" ? "Gemini" : service === "chatgpt" ? "ChatGPT" : "Claude";
-  const showIdeasCount = ["viral_and_competitor", "viral_only", "competitor_and_ideas", "ideas"].includes(mode);
+  const showIdeasCount = ["topic_discovery", "viral_and_competitor", "viral_only", "competitor_and_ideas", "ideas"].includes(mode);
 
   const handleBuild = async () => {
     const clean = topic.trim();
@@ -160,29 +166,34 @@ export function ChannelResearchRunner({
     }
   };
 
+  const extractedCandidates = responseText
+    .split(/\r?\n/)
+    .map((ln) => ln.replace(/^[-*•]\s*/, "").trim())
+    .filter((ln) => ln.length >= 10 && !ln.startsWith("```") && !ln.startsWith("{") && !ln.startsWith("}"))
+    .slice(0, 15);
+  const checkedPatterns = extractedCandidates.filter((_, i) => Boolean(selectedLines[i]));
+
   const handleSaveToBrain = async () => {
     if (!channelId) {
       onNotice("warn", "Select a channel in the sidebar first.");
       return;
     }
-    const raw = responseText.trim();
-    if (!raw) {
-      onNotice("warn", "Paste or extract AI research output first.");
+    if (!seedAfterReview) {
+      onNotice("warn", "Turn ON 'Seed Selected After Review' first so only your checked rules go into Channel Brain.");
       return;
     }
-    // Extract concise non-empty bullet/line learnings (skip raw JSON braces)
-    const lines = raw
-      .split(/\r?\n/)
-      .map((ln) => ln.replace(/^[-*•]\s*/, "").trim())
-      .filter((ln) => ln.length >= 10 && !ln.startsWith("```") && !ln.startsWith("{") && !ln.startsWith("}"))
-      .slice(0, 12);
-    const patterns = lines.length > 0 ? lines : [raw.slice(0, 300)];
+    if (checkedPatterns.length === 0) {
+      onNotice("warn", "Check at least 1 rule under 'Select to Adopt' before pushing to Channel Brain.");
+      return;
+    }
     setBusy("brain");
     try {
       const res = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/save-to-brain`, "POST", {
-        patterns,
+        selected_takeaways: checkedPatterns.map((txt) => ({ text: txt, tag: "adapt_recommended" })),
       });
-      onNotice("ok", `Saved ${res.added_count} researched rule(s) directly into Channel Brain!`);
+      setConfirmPushOpen(false);
+      setSelectedLines({});
+      onNotice("ok", `Pushed ${res.added_count} selected rule(s) into Channel Brain (existing rules kept intact).`);
       if (onAfterSave) await onAfterSave();
     } catch (err) {
       onNotice("error", err instanceof Error ? err.message : String(err));
@@ -204,6 +215,8 @@ export function ChannelResearchRunner({
       <div className="btn-row" style={{ flexWrap: "wrap", marginBottom: 8 }}>
         {(
           [
+            ["topic_discovery", "Topic Discovery"],
+            ["competitor_teardown", "Competitor Teardown"],
             ["viral_and_competitor", "Viral + Competitors"],
             ["viral_only", "Viral Research Only"],
             ["channel_brain", "Research for Channel Brain"],
@@ -226,13 +239,17 @@ export function ChannelResearchRunner({
         className="input brain-textarea"
         rows={3}
         placeholder={
-          mode === "custom_prompt"
-            ? "Write your own research prompt here to send straight to Gemini, ChatGPT, or Claude..."
-            : mode === "channel_brain"
-              ? "Example: Research beginner calisthenics audience struggles, winning 0-2.5s hook styles, cut cadences, and SEO terms to store inside Channel Brain."
-              : mode === "viral_only"
-                ? "Example: Find viral outlier patterns in no-equipment home mobility Shorts (hooks, cuts, pacing, replays)."
-                : "Example: Analyze viral Shorts & top competitors in beginner no-equipment calisthenics — hooks, cuts, camera elevation, music energy, and original ideas."
+          mode === "competitor_teardown"
+            ? "Example: Tear down AI / faceless / animated calisthenics Shorts (length, cut cadence, 0-2s visual/spoken hook, coaching cues, overlays, music arc)..."
+            : mode === "topic_discovery"
+              ? "Example: Discover 10 fresh no-equipment beginner calisthenics Short topics we haven't covered yet..."
+              : mode === "custom_prompt"
+                ? "Write your own research prompt here to send straight to Gemini, ChatGPT, or Claude..."
+                : mode === "channel_brain"
+                  ? "Example: Research beginner calisthenics audience struggles, winning 0-2.5s hook styles, cut cadences, and SEO terms to store inside Channel Brain."
+                  : mode === "viral_only"
+                    ? "Example: Find viral outlier patterns in no-equipment home mobility Shorts (hooks, cuts, pacing, replays)."
+                    : "Example: Analyze viral Shorts & top competitors in beginner no-equipment calisthenics — hooks, cuts, camera elevation, music energy, and original ideas."
         }
         value={topic}
         onChange={(e) => setTopic(e.target.value)}
@@ -345,14 +362,114 @@ export function ChannelResearchRunner({
         </div>
       )}
 
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 6 }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer", padding: "4px 10px", borderRadius: 6, border: "1px solid var(--border)", background: seedAfterReview ? "rgba(130, 153, 181, 0.14)" : "transparent" }}>
+          <input
+            type="checkbox"
+            checked={seedAfterReview}
+            onChange={(e) => {
+              const next = e.target.checked;
+              setSeedAfterReview(next);
+              if (!next) {
+                setSelectedLines({});
+                setConfirmPushOpen(false);
+              }
+            }}
+          />
+          <strong>Seed Selected After Review: {seedAfterReview ? "ON (only checked items go to Brain)" : "OFF (Reference Only — nothing goes to Brain)"}</strong>
+        </label>
+        <label className="btn ghost sm" style={{ cursor: "pointer" }} title="Load an AI response saved as .json, .txt, or .md">
+          <Upload size={12} /> Upload AI File (.json/.txt/.md)
+          <input
+            type="file"
+            hidden
+            accept=".json,.txt,.md"
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              if (!f) return;
+              try {
+                const txt = await f.text();
+                setResponseText(txt);
+                setSelectedLines({});
+                setConfirmPushOpen(false);
+                setReferenceOnlySaved(false);
+                onNotice("ok", `Loaded '${f.name}' into review box (Reference Only).`);
+              } catch (err) {
+                onNotice("error", err instanceof Error ? err.message : String(err));
+              } finally {
+                e.target.value = "";
+              }
+            }}
+          />
+        </label>
+      </div>
+
       <textarea
         className="input mono brain-textarea"
         rows={4}
-        placeholder="Paste AI response here (or review extracted output) to save into Channel Brain, Research Brief, or Ideas..."
+        placeholder="Paste or upload AI response here (or review extracted output) — defaults to Reference Only (never auto-pushed to Channel Brain)..."
         value={responseText}
-        onChange={(e) => setResponseText(e.target.value)}
+        onChange={(e) => {
+          setResponseText(e.target.value);
+          setSelectedLines({});
+          setConfirmPushOpen(false);
+          setReferenceOnlySaved(false);
+        }}
         style={{ marginBottom: 8 }}
       />
+
+      {extractedCandidates.length > 0 && (
+        <div className="session-card" style={{ marginBottom: 8, gap: 6, borderColor: seedAfterReview ? "var(--ice-blue)" : "var(--border)", opacity: seedAfterReview ? 1 : 0.78 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <strong style={{ fontSize: 12 }}>
+              {seedAfterReview
+                ? "Select to Adopt into Channel Brain (ONLY checked rules go out)"
+                : "Review Only — turn ON 'Seed Selected After Review' above to select rules"}
+            </strong>
+            <span className={`badge ${checkedPatterns.length > 0 && seedAfterReview ? "info" : "warn"}`}>
+              {referenceOnlySaved
+                ? "Kept as Reference Only"
+                : !seedAfterReview
+                  ? "Seed Toggle OFF — Saved as Reference Only"
+                  : checkedPatterns.length > 0
+                    ? `${checkedPatterns.length} selected`
+                    : "Saved as Reference Only (Not in Channel Brain)"}
+            </span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 190, overflowY: "auto" }}>
+            {extractedCandidates.map((ln, idx) => (
+              <label key={idx} style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 11.5, cursor: seedAfterReview ? "pointer" : "not-allowed" }}>
+                <input
+                  type="checkbox"
+                  disabled={!seedAfterReview}
+                  checked={seedAfterReview && Boolean(selectedLines[idx])}
+                  onChange={(e) => {
+                    setSelectedLines((prev) => ({ ...prev, [idx]: e.target.checked }));
+                    setReferenceOnlySaved(false);
+                    setConfirmPushOpen(false);
+                  }}
+                />
+                <span>{ln}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {confirmPushOpen && checkedPatterns.length > 0 && (
+        <div className="banner info" style={{ marginBottom: 8, flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+          <strong style={{ fontSize: 12 }}>Confirm Selective Push ({checkedPatterns.length} rule(s) will be appended — existing manual rules stay untouched):</strong>
+          <ul style={{ margin: "2px 0 4px 18px", fontSize: 11.5 }}>
+            {checkedPatterns.map((ln, i) => <li key={i}>{ln}</li>)}
+          </ul>
+          <div className="btn-row">
+            <button className="btn primary sm" disabled={busy !== null} onClick={() => void handleSaveToBrain()}>
+              <Brain size={12} /> {busy === "brain" ? "Pushing..." : `Confirm Push (${checkedPatterns.length})`}
+            </button>
+            <button className="btn ghost sm" onClick={() => setConfirmPushOpen(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
 
       <div className="btn-row" style={{ flexWrap: "wrap" }}>
         <button
@@ -371,12 +488,48 @@ export function ChannelResearchRunner({
           Summarize
         </button>
         <button
-          className="btn primary sm"
-          disabled={busy !== null || !responseText.trim() || !channelId}
-          onClick={() => void handleSaveToBrain()}
+          className="btn ghost sm"
+          disabled={busy !== null || !responseText.trim()}
+          onClick={() => {
+            setSelectedLines({});
+            setConfirmPushOpen(false);
+            setReferenceOnlySaved(true);
+            onNotice("info", "Kept as Reference Only (Not in Channel Brain).");
+          }}
         >
-          <Brain size={12} /> {busy === "brain" ? "Saving..." : "Save to Channel Brain"}
+          Keep as Reference Only
         </button>
+        <button
+          className="btn primary sm"
+          disabled={busy !== null || !seedAfterReview || checkedPatterns.length === 0 || !channelId}
+          onClick={() => setConfirmPushOpen(true)}
+        >
+          <Brain size={12} /> Push Selected Rules to Brain ({seedAfterReview ? checkedPatterns.length : 0})
+        </button>
+        {channelId && responseText.trim().startsWith("{") && (
+          <button
+            className="btn sm"
+            disabled={busy !== null}
+            onClick={async () => {
+              setBusy("teardown-save");
+              try {
+                const res = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/synthesize`, "POST", {
+                  research_mode: mode === "competitor_teardown" ? "competitor_teardown" : "topic_discovery",
+                  service_key: service,
+                  raw_json_override: responseText.trim(),
+                });
+                onNotice("ok", `Saved Research Report #${res.report?.id} as Reference Only (Not in Channel Brain).`);
+                if (onAfterSave) await onAfterSave();
+              } catch (err) {
+                onNotice("error", err instanceof Error ? err.message : String(err));
+              } finally {
+                setBusy(null);
+              }
+            }}
+          >
+            Save as Teardown Report (Review Only)
+          </button>
+        )}
         <button
           className="btn sm"
           disabled={busy !== null || !responseText.trim()}
@@ -390,7 +543,7 @@ export function ChannelResearchRunner({
                 source_type: `${service}_${mode}`,
                 summary: responseText.trim().slice(0, 3500),
               });
-              onNotice("ok", "Saved as Research Brief.");
+              onNotice("ok", "Saved as Reference Research Brief (not pushed to Channel Brain).");
               if (onAfterSave) await onAfterSave();
             } catch (err) {
               onNotice("error", err instanceof Error ? err.message : String(err));

@@ -15,8 +15,11 @@
     "button[aria-label='Send message']"
   ],
   "response_selectors": [
+    "[data-is-streaming='false'] .font-claude-response pre code.language-json",
+    "[data-is-streaming='false'] .font-claude-response pre code",
     "[data-is-streaming='false'] .font-claude-response",
     "[data-is-streaming='false'] .font-claude-message",
+    ".font-claude-response pre code.language-json",
     ".font-claude-response pre code",
     ".font-claude-response",
     ".font-claude-message",
@@ -26,6 +29,22 @@
   "generating_selectors": [
     "button[aria-label='Stop Response']",
     "button[aria-label*='Stop']",
+    "button[aria-label*='stop']",
     "[data-is-streaming='true']"
+  ],
+  "file_input_selectors": [
+    "input[type='file'][data-testid*='file']",
+    "input[type='file'][accept*='image']",
+    "input[type='file']"
+  ],
+  "upload_trigger_selectors": [
+    "button[aria-label*='Attach']",
+    "button[aria-label*='Upload']",
+    "button[data-testid*='file-upload']",
+    "button[aria-label*='Add content']"
+  ],
+  "upload_submenu_selectors": [
+    "[role='menuitem']:has-text('Upload')",
+    "button:has-text('Upload')"
   ]
 }

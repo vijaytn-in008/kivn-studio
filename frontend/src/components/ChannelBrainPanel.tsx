@@ -23,6 +23,7 @@ import { apiGet, apiSend } from "../api";
 import { ChannelResearchRunner } from "./ChannelResearchRunner";
 import { EmotionsPackSection } from "./EmotionsPackSection";
 import { PropsLibrarySection } from "./PropsLibrarySection";
+import { ResearchEngineSection } from "./ResearchEngineSection";
 import { ThumbnailKitSection } from "./ThumbnailKitSection";
 import { EmptyState } from "./ui/Primitives";
 import { StatusBadge } from "./ui/StatusBadge";
@@ -65,6 +66,7 @@ export function ChannelBrainPanel({
   const [musTitle, setMusTitle] = useState("");
   const [musMood, setMusMood] = useState("calm focused pulse");
   const [musBpm, setMusBpm] = useState("90");
+  const [musRole, setMusRole] = useState<"primary_bed" | "elevation_stinger">("primary_bed");
   const [musPrompt, setMusPrompt] = useState("");
   const [musPlanNote, setMusPlanNote] = useState("Google AI Pro — verify commercial rights before monetizing");
 
@@ -88,20 +90,30 @@ export function ChannelBrainPanel({
   const [visualGenEngine, setVisualGenEngine] = useState<"chatgpt_image" | "nano_banana_gemini" | "google_flow_image">("chatgpt_image");
   const [imgCacheBust, setImgCacheBust] = useState<number>(Date.now());
 
-  // Viral Benchmark Research
+  // Viral Benchmark Research & Competitor Teardown (REVIEW_ONLY by default)
   const [viralData, setViralData] = useState<any>(null);
+  const [researchMode, setResearchMode] = useState<"topic_discovery" | "competitor_teardown">("competitor_teardown");
   const [viralPillars, setViralPillars] = useState("");
   const [viralService, setViralService] = useState<"gemini" | "claude" | "chatgpt">("gemini");
   const [viralAttachRefs, setViralAttachRefs] = useState(true);
   const [viralPrompt, setViralPrompt] = useState("");
   const [viralPasteJson, setViralPasteJson] = useState("");
+  const [selectedTakeaways, setSelectedTakeaways] = useState<Record<string, { text: string; tag: string; source_report_id?: number; source_teardown_id?: number }>>({});
+  const [confirmPushReportId, setConfirmPushReportId] = useState<number | null>(null);
+  const [reportSeedToggles, setReportSeedToggles] = useState<Record<number, boolean>>({});
   const [tdTitle, setTdTitle] = useState("");
   const [tdPillar, setTdPillar] = useState("");
   const [tdUrl, setTdUrl] = useState("");
   const [tdChannel, setTdChannel] = useState("");
   const [tdViews, setTdViews] = useState("");
   const [tdWindow, setTdWindow] = useState("");
+  const [tdAccountStyle, setTdAccountStyle] = useState("");
+  const [tdLengthSec, setTdLengthSec] = useState("");
+  const [tdAvgCutSec, setTdAvgCutSec] = useState("");
   const [tdHook, setTdHook] = useState("");
+  const [tdHookSpoken, setTdHookSpoken] = useState("");
+  const [tdCuesStyle, setTdCuesStyle] = useState("");
+  const [tdOverlays, setTdOverlays] = useState("");
   const [tdStyle, setTdStyle] = useState("");
   const [tdCadence, setTdCadence] = useState("");
   const [tdMusic, setTdMusic] = useState("");
@@ -513,13 +525,82 @@ export function ChannelBrainPanel({
               </div>
               <div className="bible-field full">
                 <div className="field-label-row">
-                  <label className="field-label">Researched Patterns &amp; Teardown Learnings Saved in Brain (1 per line)</label>
-                  <span className="field-hint">Synced from Viral Research or edited here — auto-fed into Gemini, ChatGPT &amp; Claude</span>
+                  <label className="field-label">Researched Patterns &amp; Teardown Learnings ({(brain.researched_pattern_rules || []).length})</label>
+                  <span className="field-hint">Toggle Active / Muted or delete any rule without losing its original teardown report</span>
                 </div>
+                {(brain.researched_pattern_rules || []).length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}>
+                    {(brain.researched_pattern_rules || []).map((rule: any) => {
+                      const isMuted = rule.status === "MUTED";
+                      return (
+                        <div
+                          key={rule.id}
+                          className="session-card"
+                          style={{
+                            flexDirection: "row",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 10,
+                            opacity: isMuted ? 0.62 : 1,
+                          }}
+                        >
+                          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                            <div className="btn-row">
+                              <span className={`badge ${isMuted ? "warn" : "ok"}`}>{isMuted ? "MUTED" : "ACTIVE"}</span>
+                              {rule.tag && <span className="badge info">{rule.tag}</span>}
+                              {rule.source_report_id && <span className="muted mono" style={{ fontSize: 10.5 }}>Report #{rule.source_report_id}</span>}
+                            </div>
+                            <span style={{ fontSize: 12, textDecoration: isMuted ? "line-through" : "none" }}>{rule.text}</span>
+                          </div>
+                          <div className="btn-row">
+                            <button
+                              className={`btn sm ${isMuted ? "primary" : "ghost"}`}
+                              disabled={busy !== null}
+                              onClick={async () => {
+                                setBusy(`rp-tog-${rule.id}`);
+                                try {
+                                  const nextStatus = isMuted ? "ACTIVE" : "MUTED";
+                                  await apiSend(`/api/brain/channels/${channelId}/researched-patterns/${encodeURIComponent(rule.id)}`, "PUT", { status: nextStatus });
+                                  onNotice("ok", `Rule marked ${nextStatus}.`);
+                                  await loadBrain();
+                                } catch (err) {
+                                  onNotice("error", err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setBusy(null);
+                                }
+                              }}
+                            >
+                              {isMuted ? "Activate" : "Mute"}
+                            </button>
+                            <button
+                              className="btn danger sm"
+                              disabled={busy !== null}
+                              title="Remove rule from Channel Brain (original teardown report stays intact)"
+                              onClick={async () => {
+                                setBusy(`rp-del-${rule.id}`);
+                                try {
+                                  await apiSend(`/api/brain/channels/${channelId}/researched-patterns/${encodeURIComponent(rule.id)}`, "DELETE");
+                                  onNotice("ok", "Removed rule from Channel Brain (source report preserved).");
+                                  await loadBrain();
+                                } catch (err) {
+                                  onNotice("error", err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setBusy(null);
+                                }
+                              }}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 <textarea
                   className="input brain-textarea"
                   rows={3}
-                  placeholder="e.g. Open frame 1 with wrong-vs-right contrast in 1.2s; zoom punch-in before key cue..."
+                  placeholder="Optional manual patterns (1 per line) — muted rules above stay excluded from AI prompts..."
                   value={(bible.researched_patterns || []).join("\n")}
                   onChange={(e) =>
                     setBrain({
@@ -1034,15 +1115,26 @@ export function ChannelBrainPanel({
             onNotice={onNotice}
           />
 
-          {vkit.thumbnail_kit && (
-            <ThumbnailKitSection
-              thumbnailKit={vkit.thumbnail_kit}
-              onSave={async (nextTk) => {
-                await saveBrainPatch({ visual_kit: { ...vkit, thumbnail_kit: nextTk } }, "Saved locked Thumbnail Style & Ways.");
-              }}
-              onNotice={onNotice}
-            />
-          )}
+          {vkit.thumbnail_kit && (() => {
+            const thumbAnchorId = vkit.thumbnail_kit?.style_anchor_asset_id || (vkit.uploaded_slot_assets || {}).thumbnail_style_anchor;
+            const thumbAnchor = (brain.visual_kit_assets || []).find(
+              (a: any) => a.id === thumbAnchorId || a.slot_key === "thumbnail_style_anchor"
+            );
+            return (
+              <ThumbnailKitSection
+                thumbnailKit={vkit.thumbnail_kit}
+                anchorImageUrl={thumbAnchor?.url ? visualAssetSrc(thumbAnchor) : null}
+                onUploadAnchor={async (f) => {
+                  if (thumbAnchor) await replaceVisualAssetFile(thumbAnchor.id, f);
+                  else await uploadVisualAsset("thumbnail_style_anchor", "reference_image", "Thumbnail Style Anchor", f);
+                }}
+                onSave={async (nextTk) => {
+                  await saveBrainPatch({ visual_kit: { ...vkit, thumbnail_kit: nextTk } }, "Saved locked Thumbnail Style & Ways.");
+                }}
+                onNotice={onNotice}
+              />
+            );
+          })()}
 
           {(brain.visual_kit_assets || []).length > 0 && (
             <div className="panel">
@@ -1283,6 +1375,14 @@ export function ChannelBrainPanel({
       {/* 2C. VIRAL BENCHMARK RESEARCH PIPELINE */}
       {tab === "viral_research" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <ResearchEngineSection
+            channelId={channelId}
+            onAfterPromote={async () => {
+              await loadBrain();
+              await onRefresh();
+            }}
+            onNotice={onNotice}
+          />
           <ChannelResearchRunner
             channelId={channelId}
             onAfterSave={async () => {
@@ -1293,26 +1393,45 @@ export function ChannelBrainPanel({
           />
           <div className="panel">
             <div className="panel-header">
-              <h3><Search size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />YouTube Shorts Benchmark Search &amp; Teardowns</h3>
-              <button
-                className="btn primary sm"
-                disabled={busy !== null}
-                onClick={async () => {
-                  setBusy("viral-search");
-                  try {
-                    const pillars = viralPillars.split(",").map((s) => s.trim()).filter(Boolean);
-                    const res = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/search`, "POST", { pillars, max_per_pillar: 4 });
-                    onNotice(res.status === "SUCCEEDED" ? "ok" : "warn", `${res.message} (Saved ${res.saved_count} teardown(s)).`);
-                    await loadBrain();
-                  } catch (err) {
-                    onNotice("error", err instanceof Error ? err.message : String(err));
-                  } finally {
-                    setBusy(null);
-                  }
-                }}
-              >
-                <Search size={12} /> {busy === "viral-search" ? "Searching YouTube..." : "Search YouTube Shorts"}
-              </button>
+              <div>
+                <h3><Search size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />YouTube Shorts Benchmark Search &amp; Competitor Teardown</h3>
+                <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                  Default state: <strong>Saved as Reference Only (Not in Channel Brain)</strong> — research never auto-overwrites Brain rules.
+                </div>
+              </div>
+              <div className="btn-row">
+                <button
+                  className={`btn sm ${researchMode === "topic_discovery" ? "primary" : "ghost"}`}
+                  onClick={() => setResearchMode("topic_discovery")}
+                >
+                  Topic Discovery
+                </button>
+                <button
+                  className={`btn sm ${researchMode === "competitor_teardown" ? "primary" : "ghost"}`}
+                  onClick={() => setResearchMode("competitor_teardown")}
+                >
+                  Competitor Teardown
+                </button>
+                <button
+                  className="btn primary sm"
+                  disabled={busy !== null}
+                  onClick={async () => {
+                    setBusy("viral-search");
+                    try {
+                      const pillars = viralPillars.split(",").map((s) => s.trim()).filter(Boolean);
+                      const res = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/search`, "POST", { pillars, max_per_pillar: 4 });
+                      onNotice(res.status === "SUCCEEDED" ? "ok" : "warn", `${res.message} (Saved ${res.saved_count} reference teardown(s)).`);
+                      await loadBrain();
+                    } catch (err) {
+                      onNotice("error", err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                >
+                  <Search size={12} /> {busy === "viral-search" ? "Searching YouTube..." : "Search YouTube Shorts"}
+                </button>
+              </div>
             </div>
             <div className="bible-field" style={{ marginBottom: 10 }}>
               <label className="field-label">Configurable Niche Pillars (comma-separated)</label>
@@ -1325,10 +1444,26 @@ export function ChannelBrainPanel({
               <input className="input" placeholder="Channel Name" value={tdChannel} onChange={(e) => setTdChannel(e.target.value)} />
               <input className="input" placeholder="Observed Views (leave blank -> unverified)" value={tdViews} onChange={(e) => setTdViews(e.target.value)} />
               <input className="input" placeholder="Publish Window (leave blank -> unverified)" value={tdWindow} onChange={(e) => setTdWindow(e.target.value)} />
-              <input className="input" placeholder="Hook (First 2 sec)" value={tdHook} onChange={(e) => setTdHook(e.target.value)} />
-              <input className="input" placeholder="Cut Cadence & Editing Proficiency (e.g. 2.1s/cut, zoom punch)" value={tdCadence} onChange={(e) => setTdCadence(e.target.value)} />
-              <input className="input" placeholder="Video Style" value={tdStyle} onChange={(e) => setTdStyle(e.target.value)} />
-              <input className="input" placeholder="Music & Energy Pattern" value={tdMusic} onChange={(e) => setTdMusic(e.target.value)} />
+              {researchMode === "competitor_teardown" && (
+                <>
+                  <input className="input" placeholder="Account Style (AI / animated / faceless)" value={tdAccountStyle} onChange={(e) => setTdAccountStyle(e.target.value)} />
+                  <input className="input" type="number" placeholder="Video Length (sec)" value={tdLengthSec} onChange={(e) => setTdLengthSec(e.target.value)} />
+                  <input className="input" type="number" step="0.1" placeholder="Avg Cut (sec)" value={tdAvgCutSec} onChange={(e) => setTdAvgCutSec(e.target.value)} />
+                  <input className="input" placeholder="Hook 0–2s Visual" value={tdHook} onChange={(e) => setTdHook(e.target.value)} />
+                  <input className="input" placeholder="Hook 0–2s Spoken" value={tdHookSpoken} onChange={(e) => setTdHookSpoken(e.target.value)} />
+                  <input className="input" placeholder="Coaching Cues Style" value={tdCuesStyle} onChange={(e) => setTdCuesStyle(e.target.value)} />
+                  <input className="input" placeholder="Visual Overlays Used (arrows, split, pills)" value={tdOverlays} onChange={(e) => setTdOverlays(e.target.value)} />
+                  <input className="input" placeholder="Audio / Music Arc" value={tdMusic} onChange={(e) => setTdMusic(e.target.value)} />
+                </>
+              )}
+              {researchMode === "topic_discovery" && (
+                <>
+                  <input className="input" placeholder="Hook (First 2 sec)" value={tdHook} onChange={(e) => setTdHook(e.target.value)} />
+                  <input className="input" placeholder="Cut Cadence & Editing Proficiency (e.g. 2.1s/cut, zoom punch)" value={tdCadence} onChange={(e) => setTdCadence(e.target.value)} />
+                  <input className="input" placeholder="Video Style" value={tdStyle} onChange={(e) => setTdStyle(e.target.value)} />
+                  <input className="input" placeholder="Music & Energy Pattern" value={tdMusic} onChange={(e) => setTdMusic(e.target.value)} />
+                </>
+              )}
             </div>
             <button
               className="btn sm"
@@ -1336,23 +1471,33 @@ export function ChannelBrainPanel({
               onClick={async () => {
                 await apiSend(`/api/brain/channels/${channelId}/viral-research/teardowns`, "POST", {
                   cards: [{
+                    research_mode: researchMode,
                     title: tdTitle.trim(),
                     niche_pillar: tdPillar.trim(),
                     url: tdUrl.trim(),
                     channel_name: tdChannel.trim(),
                     views: tdViews.trim(),
                     publish_window: tdWindow.trim(),
+                    account_style: tdAccountStyle.trim(),
+                    video_length_sec: tdLengthSec ? Number(tdLengthSec) : null,
+                    avg_cut_sec: tdAvgCutSec ? Number(tdAvgCutSec) : null,
+                    hook_0_2s_visual: researchMode === "competitor_teardown" ? tdHook.trim() : "",
+                    hook_0_2s_spoken: tdHookSpoken.trim(),
+                    coaching_cues_style: tdCuesStyle.trim(),
+                    visual_overlays_used: tdOverlays.trim(),
+                    audio_music_arc: tdMusic.trim(),
                     hook_first_2_sec: tdHook.trim(),
                     cut_cadence_and_editing_proficiency: tdCadence.trim(),
-                    video_style: tdStyle.trim(),
+                    video_style: tdStyle.trim() || tdAccountStyle.trim(),
                     music_energy_pattern: tdMusic.trim(),
                   }],
                 });
-                setTdTitle(""); setTdUrl(""); setTdHook(""); setTdCadence("");
+                setTdTitle(""); setTdUrl(""); setTdHook(""); setTdHookSpoken(""); setTdCadence(""); setTdAccountStyle(""); setTdLengthSec(""); setTdAvgCutSec(""); setTdCuesStyle(""); setTdOverlays(""); setTdMusic("");
+                onNotice("ok", "Saved teardown card as reference only (not pushed to Channel Brain).");
                 await loadBrain();
               }}
             >
-              <Plus size={12} /> Save Teardown Card
+              <Plus size={12} /> Save Reference Teardown Card
             </button>
           </div>
 
@@ -1376,13 +1521,16 @@ export function ChannelBrainPanel({
                     setBusy("viral-synth");
                     try {
                       const res = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/synthesize`, "POST", {
+                        research_mode: researchMode,
                         service_key: viralService,
                         attach_approved_refs: viralAttachRefs,
                         raw_json_override: viralPasteJson.trim() || null,
                       });
                       if (res.status === "SUCCEEDED") {
                         setViralPasteJson("");
-                        onNotice("ok", "Saved Viral AI Synthesis report!");
+                        setSelectedTakeaways({});
+                        setConfirmPushReportId(null);
+                        onNotice("ok", "Saved as Reference Only (Not in Channel Brain). Check specific rules to adopt.");
                         await loadBrain();
                       } else {
                         if (res.prompt) setViralPrompt(res.prompt);
@@ -1395,7 +1543,7 @@ export function ChannelBrainPanel({
                     }
                   }}
                 >
-                  <Sparkles size={12} /> {busy === "viral-synth" ? "Synthesizing..." : "AI Synthesize"}
+                  <Sparkles size={12} /> {busy === "viral-synth" ? "Synthesizing..." : `AI Synthesize (${researchMode === "competitor_teardown" ? "Teardown" : "Discovery"})`}
                 </button>
               </div>
             </div>
@@ -1403,7 +1551,7 @@ export function ChannelBrainPanel({
             {(viralPrompt || viralPasteJson !== "") && (
               <div className="session-card" style={{ marginBottom: 10, gap: 6 }}>
                 {viralPrompt && <textarea className="input mono brain-textarea" rows={4} value={viralPrompt} onChange={(e) => setViralPrompt(e.target.value)} />}
-                <textarea className="input mono brain-textarea" rows={4} placeholder="Or paste Viral Synthesis JSON manually..." value={viralPasteJson} onChange={(e) => setViralPasteJson(e.target.value)} />
+                <textarea className="input mono brain-textarea" rows={4} placeholder="Or paste Synthesis / Competitor Teardown JSON manually..." value={viralPasteJson} onChange={(e) => setViralPasteJson(e.target.value)} />
               </div>
             )}
 
@@ -1413,32 +1561,160 @@ export function ChannelBrainPanel({
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {(viralData?.teardowns || []).map((t: any) => (
                   <div key={t.id} className="session-card" style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                    <div>
-                      <div className="btn-row">
+                    <div style={{ flex: 1 }}>
+                      <div className="btn-row" style={{ flexWrap: "wrap" }}>
                         <strong>{t.title}</strong>
-                        <span className="badge info">{t.niche_pillar || "general"}</span>
+                        <span className="badge info">{t.research_mode === "competitor_teardown" ? "Teardown" : (t.niche_pillar || "discovery")}</span>
+                        {t.account_style && <span className="badge">{t.account_style}</span>}
+                        {t.video_length_sec != null && <span className="badge tabular">{t.video_length_sec}s</span>}
+                        {t.avg_cut_sec != null && <span className="badge tabular">{t.avg_cut_sec}s/cut</span>}
                         <span className={`badge ${t.views === "unverified" ? "warn" : "ok"}`}>Views: {t.views}</span>
                         <span className={`badge ${t.publish_window === "unverified" ? "warn" : "info"}`}>Window: {t.publish_window}</span>
                       </div>
                       <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
                         Channel: {t.channel_name} • {t.url ? <a href={t.url} target="_blank" rel="noreferrer">{t.url}</a> : "no url"}
                       </div>
-                      {(t.hook_first_2_sec || t.cut_cadence_and_editing_proficiency || t.music_energy_pattern) && (
-                        <div className="secondary" style={{ fontSize: 11.5, marginTop: 3 }}>
-                          Hook: {t.hook_first_2_sec || "—"} | Cadence: {t.cut_cadence_and_editing_proficiency || "—"} | Music: {t.music_energy_pattern || "—"}
+                      {(t.hook_0_2s_visual || t.hook_0_2s_spoken || t.hook_first_2_sec || t.coaching_cues_style || t.visual_overlays_used || t.audio_music_arc || t.cut_cadence_and_editing_proficiency) && (
+                        <div className="secondary" style={{ fontSize: 11.5, marginTop: 4, display: "flex", flexDirection: "column", gap: 2 }}>
+                          {(t.hook_0_2s_visual || t.hook_first_2_sec) && <div><strong>0–2s Visual:</strong> {t.hook_0_2s_visual || t.hook_first_2_sec}</div>}
+                          {t.hook_0_2s_spoken && <div><strong>0–2s Spoken:</strong> {t.hook_0_2s_spoken}</div>}
+                          {t.coaching_cues_style && <div><strong>Coaching Cues:</strong> {t.coaching_cues_style}</div>}
+                          {t.visual_overlays_used && <div><strong>Overlays:</strong> {t.visual_overlays_used}</div>}
+                          {(t.audio_music_arc || t.music_energy_pattern) && <div><strong>Audio/Music Arc:</strong> {t.audio_music_arc || t.music_energy_pattern}</div>}
+                        </div>
+                      )}
+                      {(t.adaptable_takeaways || []).length > 0 && (
+                        <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3 }}>
+                          {(t.adaptable_takeaways || []).map((tk: any) => (
+                            <div key={tk.id} className="btn-row" style={{ gap: 6 }}>
+                              <span className={`badge ${tk.tag === "skip_for_brand" ? "warn" : "ok"}`}>{tk.tag}</span>
+                              <span style={{ fontSize: 11.5 }}>{tk.text}</span>
+                            </div>
+                          ))}
                         </div>
                       )}
                     </div>
+                    <button className="btn danger sm" title="Delete teardown card" onClick={async () => { await apiSend(`/api/brain/viral-research/teardowns/${t.id}`, "DELETE"); await loadBrain(); }}>
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {(viralData?.reports || []).slice(0, 5).map((rep: any) => {
+            const staged: any[] = rep.staged_takeaways || [];
+            const seedOn = Boolean(reportSeedToggles[rep.id]);
+            const selectedForRep = Object.entries(selectedTakeaways)
+              .filter(([k]) => k.startsWith(`rep_${rep.id}_`))
+              .map(([, v]) => v);
+            const isConfirming = confirmPushReportId === rep.id && seedOn;
+            const statusLabel =
+              rep.push_status === "PUSHED"
+                ? "PUSHED TO BRAIN"
+                : rep.push_status === "PARTIALLY_PUSHED"
+                  ? "PARTIALLY PUSHED"
+                  : rep.push_status === "REFERENCE_ONLY"
+                    ? "REFERENCE ONLY"
+                    : "Saved as Reference Only (Not in Channel Brain)";
+            const statusTone =
+              rep.push_status === "PUSHED" ? "ok" : rep.push_status === "PARTIALLY_PUSHED" ? "info" : "warn";
+
+            return (
+              <div key={rep.id} className="panel" style={{ borderColor: "var(--ice-blue)" }}>
+                <div className="panel-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <div>
+                    <div className="btn-row" style={{ flexWrap: "wrap" }}>
+                      <h3>Research Report #{rep.id} ({rep.research_mode === "competitor_teardown" ? "Competitor Teardown" : "Topic Discovery"} via {rep.service_used})</h3>
+                      <span className={`badge ${statusTone}`}>{statusLabel}</span>
+                    </div>
+                  </div>
+                  <div className="btn-row" style={{ flexWrap: "wrap" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer", padding: "3px 8px", borderRadius: 6, border: "1px solid var(--border)", background: seedOn ? "rgba(130, 153, 181, 0.14)" : "transparent" }}>
+                      <input
+                        type="checkbox"
+                        checked={seedOn}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setReportSeedToggles((prev) => ({ ...prev, [rep.id]: next }));
+                          if (!next) {
+                            setConfirmPushReportId(null);
+                            setSelectedTakeaways((prev) => {
+                              const copy = { ...prev };
+                              Object.keys(copy).forEach((k) => {
+                                if (k.startsWith(`rep_${rep.id}_`)) delete copy[k];
+                              });
+                              return copy;
+                            });
+                          }
+                        }}
+                      />
+                      <strong>Seed After Review: {seedOn ? "ON" : "OFF"}</strong>
+                    </label>
+                    <button
+                      className="btn ghost sm"
+                      disabled={busy !== null}
+                      onClick={async () => {
+                        setBusy(`ref-only-${rep.id}`);
+                        try {
+                          await apiSend(`/api/brain/channels/${channelId}/viral-research/keep-reference-only`, "POST", { report_id: rep.id });
+                          setConfirmPushReportId(null);
+                          setReportSeedToggles((prev) => ({ ...prev, [rep.id]: false }));
+                          onNotice("info", `Report #${rep.id} kept as Reference Only (Channel Brain untouched).`);
+                          await loadBrain();
+                        } catch (err) {
+                          onNotice("error", err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setBusy(null);
+                        }
+                      }}
+                    >
+                      Keep as Reference Only
+                    </button>
+                    <button
+                      className="btn primary sm"
+                      disabled={busy !== null || !seedOn || selectedForRep.length === 0}
+                      onClick={() => setConfirmPushReportId(rep.id)}
+                    >
+                      <Brain size={12} /> Push Selected Rules to Brain ({seedOn ? selectedForRep.length : 0})
+                    </button>
+                  </div>
+                </div>
+
+                {isConfirming && selectedForRep.length > 0 && (
+                  <div className="banner info" style={{ marginBottom: 10, flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                    <strong style={{ fontSize: 12 }}>
+                      Confirm Push — Exactly {selectedForRep.length} rule(s) will be appended to Channel Brain (manual rules stay untouched):
+                    </strong>
+                    <ul style={{ margin: "2px 0 4px 18px", fontSize: 11.5 }}>
+                      {selectedForRep.map((it, i) => (
+                        <li key={i}>
+                          <span className={`badge ${it.tag === "skip_for_brand" ? "warn" : "ok"}`} style={{ marginRight: 6 }}>{it.tag}</span>
+                          {it.text}
+                        </li>
+                      ))}
+                    </ul>
                     <div className="btn-row">
                       <button
-                        className="btn sm"
+                        className="btn primary sm"
                         disabled={busy !== null}
-                        title="Save hook, cadence & music learning directly into Channel Brain"
                         onClick={async () => {
-                          setBusy(`td-brain-${t.id}`);
+                          setBusy(`rep-push-${rep.id}`);
                           try {
-                            const r = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/save-to-brain`, "POST", { teardown_id: t.id });
-                            onNotice("ok", `Saved ${r.added_count} teardown insight(s) into Channel Brain.`);
+                            const r = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/save-to-brain`, "POST", {
+                              report_id: rep.id,
+                              selected_takeaways: selectedForRep,
+                            });
+                            setConfirmPushReportId(null);
+                            setSelectedTakeaways((prev) => {
+                              const next = { ...prev };
+                              Object.keys(next).forEach((k) => {
+                                if (k.startsWith(`rep_${rep.id}_`)) delete next[k];
+                              });
+                              return next;
+                            });
+                            onNotice("ok", `Pushed ${r.added_count} selected rule(s) to Channel Brain!`);
                             await loadBrain();
                           } catch (err) {
                             onNotice("error", err instanceof Error ? err.message : String(err));
@@ -1447,92 +1723,101 @@ export function ChannelBrainPanel({
                           }
                         }}
                       >
-                        <Brain size={11} /> Save to Brain
+                        <Check size={12} /> Confirm Push ({selectedForRep.length})
                       </button>
-                      <button className="btn danger sm" onClick={async () => { await apiSend(`/api/brain/viral-research/teardowns/${t.id}`, "DELETE"); await loadBrain(); }}>
-                        <Trash2 size={11} />
-                      </button>
+                      <button className="btn ghost sm" onClick={() => setConfirmPushReportId(null)}>Cancel</button>
                     </div>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                )}
 
-          {(viralData?.reports || []).slice(0, 1).map((rep: any) => (
-            <div key={rep.id} className="panel" style={{ borderColor: "var(--ice-blue)" }}>
-              <div className="panel-header">
-                <h3>Latest AI Synthesis Report (#{rep.id} via {rep.service_used})</h3>
-                <button
-                  className="btn sm"
-                  disabled={busy !== null}
-                  onClick={async () => {
-                    setBusy(`rep-brain-${rep.id}`);
-                    try {
-                      const r = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/save-to-brain`, "POST", { report_id: rep.id });
-                      onNotice("ok", `Saved ${r.added_count} researched pattern(s) directly into Channel Brain!`);
-                      await loadBrain();
-                    } catch (err) {
-                      onNotice("error", err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setBusy(null);
-                    }
-                  }}
-                >
-                  <Brain size={12} /> Save Researched Patterns to Channel Brain
-                </button>
-              </div>
-              {(rep.implementable_for_channel || []).length > 0 && (
-                <div style={{ marginBottom: 10 }}>
-                  <strong style={{ fontSize: 12 }}>Implementable Editing &amp; Hook Patterns</strong>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
-                    {(rep.implementable_for_channel || []).map((pat: any, idx: number) => (
-                      <div key={idx} className="session-card">
-                        <strong>{pat.pattern_name}</strong>
-                        <div className="secondary" style={{ fontSize: 11.5 }}>{pat.how_to_adapt_for_channel}</div>
-                        {pat.editing_and_audio_rule && <div className="mono muted" style={{ fontSize: 11 }}>{pat.editing_and_audio_rule}</div>}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <strong style={{ fontSize: 12 }}>Shortlisted Original Topics (1-Click Promote to Gate 1)</strong>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
-                {(rep.shortlisted_topics || []).map((tp: any, idx: number) => (
-                  <div key={idx} className="session-card" style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-                    <div>
-                      <strong>{tp.title}</strong>
-                      <div className="secondary" style={{ fontSize: 11.5 }}>Hook: {tp.hook} • Cue: {tp.teaching_point}</div>
+                {staged.length > 0 && (
+                  <div style={{ marginBottom: 10 }}>
+                    <strong style={{ fontSize: 12 }}>Extracted Takeaways — Select to Adopt (all unchecked by default)</strong>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                      {staged.map((tk: any) => {
+                        const selKey = `rep_${rep.id}_${tk.id}`;
+                        const checked = Boolean(selectedTakeaways[selKey]);
+                        return (
+                          <label key={selKey} className="session-card" style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, cursor: seedOn ? "pointer" : "not-allowed", opacity: seedOn ? 1 : 0.72 }}>
+                            <input
+                              type="checkbox"
+                              disabled={!seedOn}
+                              checked={seedOn && checked}
+                              onChange={(e) => {
+                                setConfirmPushReportId(null);
+                                setSelectedTakeaways((prev) => {
+                                  const next = { ...prev };
+                                  if (e.target.checked) {
+                                    next[selKey] = {
+                                      text: tk.text,
+                                      tag: tk.tag || "adapt_recommended",
+                                      source_report_id: rep.id,
+                                      source_teardown_id: tk.source_teardown_id,
+                                    };
+                                  } else {
+                                    delete next[selKey];
+                                  }
+                                  return next;
+                                });
+                              }}
+                            />
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                              <div className="btn-row">
+                                <span className={`badge ${tk.tag === "skip_for_brand" ? "warn" : "ok"}`}>{tk.tag || "adapt_recommended"}</span>
+                                <span className="muted" style={{ fontSize: 10.5 }}>Select to Adopt</span>
+                              </div>
+                              <span style={{ fontSize: 12 }}>{tk.text}</span>
+                              {tk.rationale && <span className="muted" style={{ fontSize: 11 }}>{tk.rationale}</span>}
+                            </div>
+                          </label>
+                        );
+                      })}
                     </div>
-                    <button
-                      className="btn primary sm"
-                      disabled={busy !== null}
-                      onClick={async () => {
-                        setBusy(`promo-${idx}`);
-                        try {
-                          const res = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/promote-to-gate1`, "POST", {
-                            title: tp.title,
-                            hook: tp.hook || "",
-                            teaching_point: tp.teaching_point || "",
-                            report_id: rep.id,
-                            topic_index: idx,
-                          });
-                          onNotice("ok", `Promoted to Project #${res.project_id} (${res.project_title}) -> Gate 1!`);
-                          await onRefresh();
-                        } catch (err) {
-                          onNotice("error", err instanceof Error ? err.message : String(err));
-                        } finally {
-                          setBusy(null);
-                        }
-                      }}
-                    >
-                      Promote to Gate 1
-                    </button>
                   </div>
-                ))}
+                )}
+
+                {(rep.shortlisted_topics || []).length > 0 && (
+                  <>
+                    <strong style={{ fontSize: 12 }}>Shortlisted Original Topics (1-Click Promote to Gate 1)</strong>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                      {(rep.shortlisted_topics || []).map((tp: any, idx: number) => (
+                        <div key={idx} className="session-card" style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                          <div>
+                            <strong>{tp.title}</strong>
+                            <div className="secondary" style={{ fontSize: 11.5 }}>Hook: {tp.hook} • Cue: {tp.teaching_point}</div>
+                          </div>
+                          <button
+                            className="btn primary sm"
+                            disabled={busy !== null}
+                            onClick={async () => {
+                              setBusy(`promo-${rep.id}-${idx}`);
+                              try {
+                                const res = await apiSend<any>(`/api/brain/channels/${channelId}/viral-research/promote-to-gate1`, "POST", {
+                                  title: tp.title,
+                                  hook: tp.hook || "",
+                                  teaching_point: tp.teaching_point || "",
+                                  report_id: rep.id,
+                                  topic_index: idx,
+                                });
+                                onNotice("ok", `Promoted to Project #${res.project_id} (${res.project_title}) -> Gate 1!`);
+                                await onRefresh();
+                              } catch (err) {
+                                onNotice("error", err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setBusy(null);
+                              }
+                            }}
+                          >
+                            Promote to Gate 1
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -1695,11 +1980,55 @@ export function ChannelBrainPanel({
           </div>
 
           <div className="panel">
-            <div className="panel-header"><h3><Music size={13} style={{ verticalAlign: "middle", marginRight: 6 }} />Music Library (Reusable Channel Tracks)</h3></div>
+            <div className="panel-header"><h3><Music size={13} style={{ verticalAlign: "middle", marginRight: 6 }} />Music Library (Reusable Channel Tracks &amp; Flow Music Presets)</h3></div>
+            {(brain.music_presets || []).length > 0 && (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 8, marginBottom: 12 }}>
+                {(brain.music_presets as any[]).map((pr) => (
+                  <div key={pr.preset_key} className="session-card" style={{ gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 12 }}>{pr.title}</strong>
+                      <span className={`badge ${pr.track_role === "elevation_stinger" ? "info" : "ok"}`}>{pr.track_role}</span>
+                    </div>
+                    <div className="muted mono" style={{ fontSize: 10.5 }}>{pr.preset_key} • ~{pr.duration_sec}s • {pr.bpm} BPM</div>
+                    <div className="secondary" style={{ fontSize: 11 }}>{pr.prompt}</div>
+                    <div className="btn-row">
+                      <button
+                        className="btn ghost sm"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(pr.prompt);
+                            onNotice("ok", `Copied '${pr.preset_key}' Google Flow Music prompt.`);
+                          } catch { /* ignore */ }
+                        }}
+                      >
+                        <Copy size={11} /> Copy Prompt
+                      </button>
+                      <button
+                        className="btn sm"
+                        onClick={() => {
+                          setMusTitle(pr.title);
+                          setMusMood(pr.mood);
+                          setMusBpm(String(pr.bpm));
+                          setMusRole(pr.track_role === "elevation_stinger" ? "elevation_stinger" : "primary_bed");
+                          setMusPrompt(pr.prompt);
+                          onNotice("info", `Loaded '${pr.preset_key}' into form below.`);
+                        }}
+                      >
+                        Use in Form
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="form-grid">
               <input className="input" placeholder="Track title" value={musTitle} onChange={(e) => setMusTitle(e.target.value)} />
               <input className="input" placeholder="Mood (e.g. calm minimalist pulse)" value={musMood} onChange={(e) => setMusMood(e.target.value)} />
               <input className="input" type="number" placeholder="BPM (e.g. 90)" value={musBpm} onChange={(e) => setMusBpm(e.target.value)} />
+              <select className="input" value={musRole} onChange={(e) => setMusRole(e.target.value as any)}>
+                <option value="primary_bed">Role: primary_bed</option>
+                <option value="elevation_stinger">Role: elevation_stinger</option>
+              </select>
               <input className="input" placeholder="Plan note (commercial use check)" value={musPlanNote} onChange={(e) => setMusPlanNote(e.target.value)} />
             </div>
             <div className="bible-field" style={{ marginBottom: 10 }}>
@@ -1720,6 +2049,7 @@ export function ChannelBrainPanel({
                   title: musTitle.trim(),
                   mood: musMood.trim(),
                   bpm: musBpm ? Number(musBpm) : null,
+                  track_role: musRole,
                   prompt: musPrompt.trim(),
                   plan_note: musPlanNote.trim(),
                 });
@@ -1734,7 +2064,9 @@ export function ChannelBrainPanel({
                 {(brain.music_library || []).map((t: any) => (
                   <div key={t.id} className="session-card" style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
                     <div>
-                      <strong>{t.title}</strong> <span className="badge info">{t.mood}</span> {t.bpm && <span className="badge tabular">{t.bpm} BPM</span>}
+                      <strong>{t.title}</strong>{" "}
+                      <span className={`badge ${t.track_role === "elevation_stinger" ? "info" : "ok"}`}>{t.track_role || "primary_bed"}</span>{" "}
+                      <span className="badge info">{t.mood}</span> {t.bpm && <span className="badge tabular">{t.bpm} BPM</span>}
                       <div className="muted" style={{ fontSize: 11 }}>{t.plan_note}</div>
                     </div>
                     <button className="btn danger sm" onClick={async () => { await apiSend(`/api/brain/music-tracks/${t.id}`, "DELETE"); await loadBrain(); }}>

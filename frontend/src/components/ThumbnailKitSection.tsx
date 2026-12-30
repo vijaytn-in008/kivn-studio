@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Copy, Lock, Save } from "lucide-react";
+import { Copy, Lock, Save, Upload } from "lucide-react";
 
 interface ThumbnailWay {
   key: string;
@@ -21,11 +21,13 @@ interface ThumbnailKit {
 
 interface Props {
   thumbnailKit: ThumbnailKit;
+  anchorImageUrl?: string | null;
+  onUploadAnchor?: (file: File) => Promise<void>;
   onSave: (nextKit: ThumbnailKit) => Promise<void>;
   onNotice: (kind: "ok" | "warn" | "error" | "info", msg: string) => void;
 }
 
-export function ThumbnailKitSection({ thumbnailKit, onSave, onNotice }: Props) {
+export function ThumbnailKitSection({ thumbnailKit, anchorImageUrl, onUploadAnchor, onSave, onNotice }: Props) {
   const [draft, setDraft] = useState<ThumbnailKit | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -93,6 +95,39 @@ export function ThumbnailKitSection({ thumbnailKit, onSave, onNotice }: Props) {
           </button>
         </div>
       </div>
+
+      {onUploadAnchor && (
+        <div className="session-card" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", borderColor: anchorImageUrl ? "var(--border)" : "var(--amber, #c98f3b)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            {anchorImageUrl ? (
+              <img src={anchorImageUrl} alt="Thumbnail Style Anchor" style={{ width: 64, height: 84, objectFit: "cover", borderRadius: 4, border: "1px solid var(--border)" }} />
+            ) : (
+              <span className="badge warn">Style Anchor Missing</span>
+            )}
+            <div>
+              <strong style={{ fontSize: 12 }}>Thumbnail Style Anchor (15% clear top margin enforced)</strong>
+              <div className="muted" style={{ fontSize: 11 }}>
+                {anchorImageUrl
+                  ? "Attached automatically to ChatGPT thumbnail runs to preserve exact chalk-on-black styling."
+                  : "Upload your locked chalk-on-black style reference so thumbnails never drift or clip headline text."}
+              </div>
+            </div>
+          </div>
+          <label className="btn sm" style={{ cursor: "pointer" }}>
+            <Upload size={12} /> {anchorImageUrl ? "Replace Style Anchor" : "Upload Style Anchor"}
+            <input
+              type="file"
+              hidden
+              accept=".png,.jpg,.jpeg,.webp"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void onUploadAnchor(f);
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+      )}
 
       {swatches.length > 0 && (
         <div className="btn-row" style={{ flexWrap: "wrap", gap: 8 }}>

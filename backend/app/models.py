@@ -482,6 +482,7 @@ class MusicLibraryTrack(Base):
     prompt: Mapped[str] = mapped_column(Text, default="")
     file_path: Mapped[str] = mapped_column(String(500), default="")
     plan_note: Mapped[str] = mapped_column(String(200), default="Verify Google AI Pro/Plus commercial rights before monetizing")
+    track_role: Mapped[str] = mapped_column(String(40), default="primary_bed")  # primary_bed | elevation_stinger
     approved: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -563,6 +564,7 @@ class CompetitorTeardown(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id", ondelete="CASCADE"), index=True)
+    research_mode: Mapped[str] = mapped_column(String(40), default="topic_discovery")  # topic_discovery | competitor_teardown
     niche_pillar: Mapped[str] = mapped_column(String(160), default="")
     url: Mapped[str] = mapped_column(String(500), default="")
     channel_name: Mapped[str] = mapped_column(String(180), default="unverified")
@@ -574,6 +576,16 @@ class CompetitorTeardown(Base):
     video_style: Mapped[str] = mapped_column(String(180), default="")
     cut_cadence_and_editing_proficiency: Mapped[str] = mapped_column(Text, default="")
     music_energy_pattern: Mapped[str] = mapped_column(String(220), default="")
+    # Competitor Teardown structured fields (faceless / AI-driven / animated outlier analysis)
+    account_style: Mapped[str] = mapped_column(String(160), default="")
+    video_length_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    avg_cut_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hook_0_2s_visual: Mapped[str] = mapped_column(Text, default="")
+    hook_0_2s_spoken: Mapped[str] = mapped_column(Text, default="")
+    coaching_cues_style: Mapped[str] = mapped_column(Text, default="")
+    visual_overlays_used: Mapped[str] = mapped_column(Text, default="")
+    audio_music_arc: Mapped[str] = mapped_column(Text, default="")
+    adaptable_takeaways: Mapped[list] = mapped_column(JSON, default=list)
     verified_stats: Mapped[bool] = mapped_column(Boolean, default=False)
     shortlisted: Mapped[bool] = mapped_column(Boolean, default=True)
     raw_metadata: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -581,16 +593,47 @@ class CompetitorTeardown(Base):
 
 
 class ViralSynthesisReport(Base):
-    """Browser AI comparison of shortlisted 1M+ Shorts against active Channel Brain."""
+    """Staged, reviewable ResearchReport comparing outlier Shorts against active Channel Brain.
+
+    ALWAYS defaults to push_status='REVIEW_ONLY' — never auto-pushes into ChannelBrain.
+    """
 
     __tablename__ = "viral_synthesis_reports"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id", ondelete="CASCADE"), index=True)
+    research_mode: Mapped[str] = mapped_column(String(40), default="topic_discovery")  # topic_discovery | competitor_teardown
+    push_status: Mapped[str] = mapped_column(String(40), default="REVIEW_ONLY")  # REVIEW_ONLY | REFERENCE_ONLY | PARTIALLY_PUSHED | PUSHED
     service_used: Mapped[str] = mapped_column(String(60), default="gemini")
     teardown_ids: Mapped[list] = mapped_column(JSON, default=list)
     implementable_for_channel: Mapped[list] = mapped_column(JSON, default=list)
+    staged_takeaways: Mapped[list] = mapped_column(JSON, default=list)
+    pushed_rule_ids: Mapped[list] = mapped_column(JSON, default=list)
     shortlisted_topics: Mapped[list] = mapped_column(JSON, default=list)
     gate1_prompt_packets: Mapped[list] = mapped_column(JSON, default=list)
     raw_text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ResearchSession(Base):
+    """2-Stage Viral Research Engine session (Gemini Discovery -> ChatGPT Validation -> Selective Ingestion).
+
+    ALWAYS defaults to push_status='REVIEW_ONLY' — NEVER auto-overwrites ChannelBrain.
+    """
+
+    __tablename__ = "research_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id", ondelete="CASCADE"), index=True)
+    focus_hint: Mapped[str] = mapped_column(Text, default="")
+    gemini_prompt: Mapped[str] = mapped_column(Text, default="")
+    gemini_raw_json: Mapped[str] = mapped_column(Text, default="")
+    gemini_parsed_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    chatgpt_prompt: Mapped[str] = mapped_column(Text, default="")
+    chatgpt_raw_json: Mapped[str] = mapped_column(Text, default="")
+    chatgpt_validated_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    push_status: Mapped[str] = mapped_column(String(40), default="REVIEW_ONLY")  # REVIEW_ONLY | REFERENCE_ONLY | PARTIALLY_PUSHED | PUSHED
+    pushed_rule_ids: Mapped[list] = mapped_column(JSON, default=list)
+    promoted_project_ids: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

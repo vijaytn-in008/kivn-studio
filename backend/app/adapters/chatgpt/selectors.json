@@ -18,12 +18,17 @@
     "button[aria-label='Send prompt']"
   ],
   "response_selectors": [
+    "[data-message-author-role='assistant'] pre code.language-json",
     "[data-message-author-role='assistant'] pre code",
+    "[data-testid='code-block'] code",
+    "[data-message-author-role='assistant'] .cm-content",
     "[data-message-author-role='assistant'] .markdown",
+    "[data-message-author-role='assistant'] code",
     "[data-message-author-role='assistant']",
     "[data-turn='assistant'] pre code",
     "[data-turn='assistant'] .markdown",
     "[data-turn='assistant']",
+    "[data-testid^='conversation-turn-'] pre code",
     "[data-testid^='conversation-turn-'] .markdown",
     "[data-testid^='conversation-turn-'] .whitespace-pre-wrap",
     "[data-testid^='conversation-turn-']",
@@ -34,5 +39,23 @@
     "button[data-testid='stop-button']",
     "button[aria-label*='Stop']",
     "button[aria-label*='stop']"
+  ],
+  "file_input_selectors": [
+    "input[type='file'][accept*='image']",
+    "input[type='file'][multiple]",
+    "input[type='file']"
+  ],
+  "upload_trigger_selectors": [
+    "button[data-testid='composer-plus-btn']",
+    "button[aria-label*='Attach']",
+    "button[aria-label*='Add photos']",
+    "button[aria-label*='Upload']",
+    "button[aria-label*='Add files']"
+  ],
+  "upload_submenu_selectors": [
+    "[role='menuitem']:has-text('Add photos')",
+    "[role='menuitem']:has-text('Upload from computer')",
+    "[role='menuitem']:has-text('Upload')",
+    "button:has-text('Add photos & files')"
   ]
 }

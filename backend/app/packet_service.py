@@ -211,9 +211,12 @@ def build_monochrome_thumbnail_prompt(
         hook_words=clean_hook,
         tempo_badge=tempo_badge or "L1 · 2-1-1 TEMPO",
     )
+    prompt += "\nTOP MARGIN RULE: Leave a clean 15% clear dark margin along the very top edge so headline lettering and the tempo badge never clip."
     if video_format == "long":
         prompt = prompt.replace("9:16 aspect ratio, vertical framing", ratio).replace("YouTube Short thumbnail", "YouTube thumbnail")
-    return prompt
+    from app.brain_service import sanitize_ai_visual_prompt
+
+    return sanitize_ai_visual_prompt(prompt, append_negatives=False)
 
 
 def validate_packet_payload(
@@ -298,8 +301,71 @@ def validate_packet_payload(
             muscles = [str(m).strip() for m in muscles if str(m).strip()]
 
         is_teaching = source_type != "local_meme_or_stock"
+        from app.brain_service import (
+            ORBITAL_CAMERA_MOVEMENTS,
+            VALID_CAMERA_MOVEMENTS,
+            VALID_CAMERA_SPEEDS,
+            VALID_CAMERA_START_END_ANGLES,
+            VALID_SECONDARY_SUBJECT_TYPES,
+        )
+
+        # Legacy camera_angle compatibility + Cinematic Orbital Camera System
+        legacy_to_orbital = {
+            "strict_side_profile": "side_profile_right",
+            "front_symmetrical": "front_center",
+            "three_quarter_back": "back_right_45",
+            "low_45_diagonal": "front_right_45",
+            "floor_level_wide": "side_profile_right",
+            "three_quarter_front": "front_right_45",
+        }
+        raw_start_angle = str(sc_raw.get("camera_start_angle") or "").strip().lower()
+        raw_end_angle = str(sc_raw.get("camera_end_angle") or "").strip().lower()
+        raw_cam_move = str(sc_raw.get("camera_movement") or "locked_static").strip().lower()
+        raw_cam_speed = str(sc_raw.get("camera_speed") or "very_slow_steady").strip().lower()
+
+        cam_start_angle = raw_start_angle or legacy_to_orbital.get(cam_angle, cam_angle or "side_profile_right")
+        if cam_start_angle not in VALID_CAMERA_START_END_ANGLES:
+            cam_start_angle = "side_profile_right"
+        cam_end_angle = raw_end_angle or cam_start_angle
+        if cam_end_angle not in VALID_CAMERA_START_END_ANGLES:
+            cam_end_angle = cam_start_angle
+
+        # Reject any single-clip orbit exceeding 90 degrees (prevents AI limb morphing & wasted Flow credits)
+        import re as _re_orb
+        orb_deg_m = _re_orb.search(r"orbit.*?(1\d{2}|[2-9]\d{2}|9[1-9])", raw_cam_move)
+        if orb_deg_m:
+            errors.append(
+                f"Scene {scene_num}: single-clip orbital movement '{raw_cam_move}' exceeds 90° limit (causes limb morphing). Max allowed: 90°."
+            )
+            cam_movement = "locked_static"
+        elif raw_cam_move not in VALID_CAMERA_MOVEMENTS:
+            warnings.append(f"Scene {scene_num}: unknown `camera_movement` '{raw_cam_move}' normalized to 'locked_static'.")
+            cam_movement = "locked_static"
+        else:
+            cam_movement = raw_cam_move
+
+        if cam_movement in ORBITAL_CAMERA_MOVEMENTS and cam_end_angle == cam_start_angle:
+            warnings.append(
+                f"Scene {scene_num}: orbital movement '{cam_movement}' should set a different `camera_end_angle` than `camera_start_angle` ('{cam_start_angle}')."
+            )
+        cam_speed = raw_cam_speed if raw_cam_speed in VALID_CAMERA_SPEEDS else "very_slow_steady"
+
+        # Optional clean secondary drawing subject guardrail
+        raw_sec = sc_raw.get("secondary_subject")
+        if isinstance(raw_sec, dict):
+            sec_type = str(raw_sec.get("type") or "none").strip().lower()
+            if sec_type not in VALID_SECONDARY_SUBJECT_TYPES:
+                sec_type = "none"
+            secondary_subject = {
+                "type": sec_type,
+                "description": str(raw_sec.get("description") or "").strip(),
+                "placement": str(raw_sec.get("placement") or "").strip(),
+            }
+        else:
+            secondary_subject = {"type": "none", "description": "", "placement": ""}
+
         if is_teaching:
-            if not cam_angle or (allowed_angles and cam_angle not in allowed_angles):
+            if not cam_angle or (allowed_angles and cam_angle not in allowed_angles and cam_angle not in VALID_CAMERA_START_END_ANGLES):
                 errors.append(
                     f"Scene {scene_num}: `camera_angle` ('{cam_angle}') must match Camera Angle Matrix {sorted(allowed_angles)}."
                 )
@@ -365,6 +431,50 @@ def validate_packet_payload(
         ).upper().strip()
         if music_envelope not in VALID_MUSIC_ENVELOPES:
             music_envelope = "REDUCE"
+
+        VALID_MUSIC_CUES = ("SUDDEN_HIT", "SUBTLE_BED", "MUTE_DROP", "ELEVATE_SWELL")
+        VALID_VOICE_TONES = ("HOOK_PUNCH", "EMPATHETIC_MISTAKE", "SLOW_TEACH", "BREAKTHROUGH_LIFT", "WARM_CLOSE")
+
+        raw_music_cue = str(sc_raw.get("music_cue") or "").upper().strip()
+        if raw_music_cue and raw_music_cue not in VALID_MUSIC_CUES:
+            errors.append(
+                f"Scene {scene_num} has invalid `music_cue` '{raw_music_cue}' (allowed: {', '.join(VALID_MUSIC_CUES)})."
+            )
+            music_cue = "SUBTLE_BED"
+        elif not raw_music_cue:
+            music_cue = "SUDDEN_HIT" if scene_num == 1 else ("ELEVATE_SWELL" if scene_num == len(scenes_in) else "SUBTLE_BED")
+            warnings.append(f"Scene {scene_num} omitted `music_cue` (defaulted to {music_cue}).")
+        else:
+            music_cue = raw_music_cue
+
+        raw_vt = str(sc_raw.get("voice_tone") or "").upper().strip()
+        if raw_vt in VALID_VOICE_TONES:
+            voice_tone_key = raw_vt
+        else:
+            voice_tone_key = "HOOK_PUNCH" if scene_num == 1 else ("WARM_CLOSE" if scene_num == len(scenes_in) else "SLOW_TEACH")
+            if raw_vt and raw_vt.isalpha():
+                warnings.append(f"Scene {scene_num} `voice_tone` '{raw_vt}' normalized to {voice_tone_key}.")
+
+        # Structured 9-field plain-English Exercise Biomechanics & Sketch Art Cue
+        BIOMECH_FIELDS = (
+            "exercise_name",
+            "body_orientation",
+            "head_and_neck_placement",
+            "arms_and_hands_placement",
+            "legs_and_feet_placement",
+            "glued_contact_points",
+            "forbidden_movements",
+            "start_motion_end",
+            "sketch_art_cue",
+        )
+        biomech_vals = {bf: str(sc_raw.get(bf) or "").strip() for bf in BIOMECH_FIELDS}
+        missing_bio = [bf for bf, v in biomech_vals.items() if not v]
+        if missing_bio:
+            warnings.append(
+                f"Scene {scene_num} missing detailed placement field(s): {', '.join(missing_bio)}."
+            )
+        if not biomech_vals["start_motion_end"] and (start_pos or end_pos):
+            biomech_vals["start_motion_end"] = f"{start_pos} -> slow controlled rep -> {end_pos}".strip(" ->")
 
         channel_obj = db.query(Channel).filter_by(id=channel_id).first()
         is_calkith_ch = bool(channel_obj and "calkith" in (channel_obj.name or "").lower())
@@ -432,12 +542,20 @@ def validate_packet_payload(
             "source_type": source_type,
             "character_layout_ref": layout_ref,
             "camera_angle": cam_angle or "strict_side_profile",
+            "camera_start_angle": cam_start_angle,
+            "camera_movement": cam_movement,
+            "camera_end_angle": cam_end_angle,
+            "camera_speed": cam_speed,
+            "secondary_subject": secondary_subject,
             "elevation": elevation,
             "environment": environment,
             "subject_action": subject_action,
             "hook_placement": hook_placement,
             "content_focus": content_focus,
-            "voice_tone": voice_tone,
+            "voice_tone": voice_tone_key if "voice_tone_key" in locals() else voice_tone,
+            "voice_tone_note": voice_tone,
+            "music_cue": music_cue,
+            **biomech_vals,
             "cut_and_edit_plan": cut_edit_plan,
             "scene_to_scene_transition": cut_edit_plan,
             "narrator_with_assets": narrator_with_assets,
@@ -472,6 +590,23 @@ def validate_packet_payload(
         errors.append(
             f"Flow credits {total_flow_credits} exceed max_flow_credits cap ({max_flow_credits}). Mix 0-credit stock/diagram scenes or cut Flow clips."
         )
+
+    # Camera Variety Guard: warn if 4+ scene video uses only 1 repeated angle OR zero movement variety
+    if len(normalized_scenes) >= 4:
+        unique_start_angles = {s.get("camera_start_angle") or s.get("camera_angle") for s in normalized_scenes}
+        unique_end_angles = {s.get("camera_end_angle") or s.get("camera_angle") for s in normalized_scenes}
+        all_angles_used = unique_start_angles | unique_end_angles
+        unique_movements = {s.get("camera_movement") or "locked_static" for s in normalized_scenes}
+        if len(all_angles_used) <= 1:
+            warnings.append(
+                f"Camera Variety Warning: all {len(normalized_scenes)} scenes share 1 repeated angle ({next(iter(all_angles_used), 'n/a')}). "
+                "Mix e.g. front_right_45 -> smooth_orbit_right_45 -> side_profile_right, tight_joint_closeup, and back_view."
+            )
+        if unique_movements == {"locked_static"}:
+            warnings.append(
+                "Camera Variety Warning: zero camera movement variety (every scene is locked_static). "
+                "Add slow_push_in, smooth_pull_back, or smooth_orbit_45/90 arcs for multi-plane biomechanics."
+            )
 
     if any(sc["source_type"] == "local_meme_or_stock" for sc in normalized_scenes):
         cd = check_asset_cooldown(db, channel_id)
@@ -614,8 +749,17 @@ def build_packet_generation_prompt(db: Session, project_id: int) -> dict[str, An
         .all()
         if (ev.proposed_rule or ev.reason)
     ]
-    researched_patterns = [str(p).strip() for p in (bible.get("researched_patterns") or []) if str(p).strip()]
-    saved_research = "; ".join((researched_patterns + research_mem)[:6])
+    from app.brain_service import get_active_researched_patterns
+
+    researched_patterns = get_active_researched_patterns(bible)
+    seen_sr: set[str] = set()
+    merged_sr: list[str] = []
+    for txt in researched_patterns + research_mem:
+        low = str(txt).strip().lower()
+        if low and low not in seen_sr:
+            seen_sr.add(low)
+            merged_sr.append(str(txt).strip())
+    saved_research = "; ".join(merged_sr[:8])
     target_total_sec = int(
         project.target_duration_sec
         or (budget.get("default_long_duration_sec", 420) if project.format == "long" else budget.get("default_short_duration_sec", 30))
@@ -627,6 +771,26 @@ def build_packet_generation_prompt(db: Session, project_id: int) -> dict[str, An
     emotion_keys = [c["emotion_key"] for c in emotion_cards]
     props_block = format_props_selection_prompt_block(brain, is_calkith=bool(channel and "calkith" in (channel.name or "").lower()))
     exclusion_block = format_already_covered_exclusion_block(db, channel.id) if channel else ""
+    existing_pkt = db.query(ProductionPacket).filter_by(project_id=project_id).first()
+    val_res = (existing_pkt.concept or {}).get("validated_research") if (existing_pkt and isinstance(existing_pkt.concept, dict)) else None
+    validated_research_block = ""
+    if isinstance(val_res, dict) and val_res:
+        vr_lines = ["### Pre-Validated Research Plan (Promoted from Gemini → ChatGPT)"]
+        if val_res.get("hook_visual") or val_res.get("hook_spoken"):
+            vr_lines.append(f"- **Hooks:** Visual={val_res.get('hook_visual', '')} | Spoken={val_res.get('hook_spoken', '')} | Text={val_res.get('hook_text', '')}")
+        if val_res.get("camera_plan"):
+            vr_lines.append(f"- **Validated Orbital Camera Plan:** {json.dumps(val_res['camera_plan'])}")
+        if val_res.get("elevated_music_arc"):
+            vr_lines.append(f"- **Music Elevation Arc:** {val_res['elevated_music_arc']}")
+        if val_res.get("subject_emotions"):
+            vr_lines.append(f"- **Suggested Subject Emotions:** {', '.join(str(x) for x in val_res['subject_emotions'])}")
+        if val_res.get("narration_cadence"):
+            vr_lines.append(f"- **Narration Cadence:** {val_res['narration_cadence']}")
+        if val_res.get("description_template"):
+            vr_lines.append(f"- **SEO Description Template:** {val_res['description_template']}")
+        if val_res.get("seo_keywords"):
+            vr_lines.append(f"- **SEO Keywords:** {', '.join(str(x) for x in val_res['seo_keywords'])}")
+        validated_research_block = "\n".join(vr_lines) + "\n"
 
     domain_hint = "\n".join(
         f"- {e.name} [{e.best_angle}]: cues={'; '.join(e.cues[:3])} | avoid={'; '.join(e.common_mistakes[:2])}"
@@ -651,10 +815,23 @@ def build_packet_generation_prompt(db: Session, project_id: int) -> dict[str, An
 {('- **Saved Researched Patterns Inside Channel Brain:** ' + saved_research + chr(10)) if saved_research else ''}- **Never Does:** {'; '.join(bible.get('never_does') or [])}
 - **Voice Timing (Kokoro {audio_prof.get('voice_id', voice.get('voice_id', 'am_onyx'))} @ {audio_prof.get('base_speed', 0.98)}x):** Fit every `narration_line` to `target_duration_sec` using scene `pacing_mode` (`ELEVATE` ~2.55 w/s hook, `NORMAL` ~2.4 w/s, `SLOW_TEACH` ~2.15 w/s form cues) + 0.35s breath buffer.
 - **4–6 Scene / <= {budget.get('max_flow_credits', 48)} Flow Credit Budget:** Produce {budget.get('min_scenes', 4)}–{budget.get('max_scenes', 6)} scenes total. Each `google_flow` scene = {budget.get('credits_per_flow_clip', 10)} credits; `local_meme_or_stock` or `still_diagram_card` = 0 credits. Keep total Flow credits <= {budget.get('max_flow_credits', 48)}. Thumbnail engine: `{budget.get('thumbnail_engine', 'chatgpt')}` (0 Flow credits).
+- **Music Cue & Voice Tone Pairing (REQUIRED on every scene):**
+  - `music_cue`: `SUDDEN_HIT` | `SUBTLE_BED` | `MUTE_DROP` | `ELEVATE_SWELL`
+  - `voice_tone`: `HOOK_PUNCH` (1.04x) | `EMPATHETIC_MISTAKE` (0.97x) | `SLOW_TEACH` (0.91x) | `BREAKTHROUGH_LIFT` (1.02x) | `WARM_CLOSE` (0.99x)
+- **Strict Plain-English Exercise & Body Placement Schema (REQUIRED on every exercise scene; ban vague clinical words like supine/prone alone):**
+  - `exercise_name` (e.g., "Floor Glute Bridge"), `body_orientation` (camera angle + head-to-feet direction + blank margins), `head_and_neck_placement`, `arms_and_hands_placement`, `legs_and_feet_placement`, `glued_contact_points`, `forbidden_movements` (e.g., "NO sit-up crunch, NO propping on hands"), `start_motion_end`, and `sketch_art_cue` (ONE clean monochrome graphite visual teaching cue per scene).
+- **Thumbnail Top Margin Rule:** Leave a 15% clear top margin in `thumbnail_prompt` so headline lettering never clips.
 - **Allowed `character_layout_ref`:** {', '.join(VALID_LAYOUT_SLOTS)}
+- **Cinematic 3D Orbital Camera System (ALL 4 fields REQUIRED on every scene — ANY direction up to 90°!):**
+  - `camera_start_angle` & `camera_end_angle`: `front_center` | `front_left_45` | `front_right_45` | `side_profile_left` | `side_profile_right` | `back_left_45` | `back_right_45` | `back_view` | `low_angle_up` | `high_angle_down` | `overhead_top_down` | `ground_floor_level` | `tight_joint_closeup` | `split_comparison`
+  - `camera_movement`: `locked_static` | `slow_push_in` | `smooth_pull_back` | `smooth_orbit_left_45` | `smooth_orbit_right_45` | `smooth_orbit_left_90` | `smooth_orbit_right_90` | `smooth_arc_top_to_down_45` | `smooth_arc_top_to_down_90` | `smooth_arc_bottom_to_top_45` | `smooth_arc_bottom_to_top_90` | `smooth_diagonal_orbit_up_right` | `smooth_diagonal_orbit_up_left` | `smooth_diagonal_orbit_down_right` | `smooth_diagonal_orbit_down_left` | `gentle_vertical_pan` | `crane_up` | `crane_down` | `subtle_horizontal_track`
+  - `camera_speed`: `very_slow_steady` | `smooth_cinematic`
+  - Choose ANY smooth direction (left↔right, top→down, bottom→top, diagonal 3D, crane up/down) up to 90° per clip so viewers see two planes of biomechanics mid-rep, and `locked_static` or `slow_push_in` on precision alignment checks.
+- **Optional Clean Secondary Drawing Subject (`secondary_subject`):**
+  - `type`: `none` | `ghosted_pose_comparison` | `minimal_anatomy_diagram` | `clean_sketch_figure` | `progression_inset`, with `description` and `placement` (clean fine-graphite drawing, zero distorted faces/limbs).
 - **Allowed `camera_angle`:** {', '.join(angles_list)}
 - **Allowed `active_muscles_11_group` (exact keys):** {', '.join(muscles_list)}
-{(f'- **Allowed `emotion_state` (REQUIRED on every scene):** {", ".join(emotion_keys)} — pick the emotion that fits each scene arc (e.g., frustration/tired on mistakes, surprised/relaxed_relief on the fix, little_happy/high_dopamine on the payoff) plus `emotion_intensity` (`subtle` | `moderate` | `intense`).' + chr(10)) if emotion_keys else ''}{(props_block + chr(10)) if props_block else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
+{(f'- **Allowed `emotion_state` (REQUIRED on every scene):** {", ".join(emotion_keys)} — pick the emotion that fits each scene arc (e.g., frustration/tired on mistakes, surprised/relaxed_relief on the fix, little_happy/high_dopamine on the payoff) plus `emotion_intensity` (`subtle` | `moderate` | `intense`).' + chr(10)) if emotion_keys else ''}{(props_block + chr(10)) if props_block else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{validated_research_block}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
 
 ### Complete Engaging Scene Requirements
 Return BOTH top-level `concept.hook_placement` + `concept.camera_continuity_plan`, AND for EVERY scene specify:
@@ -682,6 +859,11 @@ Return STRICT JSON ONLY (no prose outside JSON):
       "source_type": "google_flow",
       "character_layout_ref": "side_profile",
       "camera_angle": "strict_side_profile",
+      "camera_start_angle": "front_right_45",
+      "camera_movement": "smooth_orbit_right_45",
+      "camera_end_angle": "side_profile_right",
+      "camera_speed": "very_slow_steady",
+      "secondary_subject": {{"type": "none", "description": "", "placement": ""}},
       "elevation": "eye_level",
       "environment": "Clean studio paper canvas floor (#F4F3EE)",
       "subject_action": "Mannequin enters high plank and lowers slowly over 2-1-1 tempo",

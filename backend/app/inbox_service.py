@@ -119,10 +119,29 @@ def wait_for_stable_file(
 
 
 def detect_media_kind(path: Path) -> tuple[str | None, str]:
-    """Identify image vs video via magic bytes first (handles extensionless Flow downloads)."""
+    """Identify image vs video vs audio via magic bytes first (handles extensionless Flow downloads).
+
+    Explicitly rejects HTML/JSON/XML/text error pages so broken responses are never saved as media.
+    """
     try:
-        head = path.read_bytes()[:32]
+        head = path.read_bytes()[:64]
     except OSError:
+        return None, ""
+
+    if not head:
+        return None, ""
+
+    # Reject HTML/JSON/XML/error bodies immediately even if filename ends in .png or .mp4
+    stripped_head = head.lstrip().lower()
+    if (
+        stripped_head.startswith(b"<!doctype")
+        or stripped_head.startswith(b"<html")
+        or stripped_head.startswith(b"<?xml")
+        or stripped_head.startswith(b"<head")
+        or stripped_head.startswith(b'{"error')
+        or stripped_head.startswith(b"access denied")
+        or stripped_head.startswith(b"forbidden")
+    ):
         return None, ""
 
     if len(head) >= 8 and head[:8] == b"\x89PNG\r\n\x1a\n":
@@ -153,14 +172,15 @@ def detect_media_kind(path: Path) -> tuple[str | None, str]:
         return "video", (".mkv" if ext == ".mkv" else ".webm")
 
     ext = path.suffix.lower()
-    if ext in IMAGE_EXTS:
-        return "image", (".jpg" if ext == ".jpeg" else ext)
     if ext in AUDIO_EXTS:
         return "audio", ext
     if ext in VIDEO_EXTS:
-        return "video", ext
+        probe = verify_video_clip(path)
+        return ("video", ext) if probe.get("verified") else (None, "")
+    if ext in IMAGE_EXTS:
+        return "image", (".jpg" if ext == ".jpeg" else ext)
 
-    # Fallback probe ONLY when magic bytes didn't match known images
+    # Fallback probe ONLY when magic bytes didn't match known images/error bodies
     probe = verify_video_clip(path)
     if probe.get("verified"):
         return "video", ".mp4"
@@ -412,25 +432,13 @@ def ingest_file_to_project_inbox(
     stamp = _utcnow().strftime("%Y%m%d_%H%M%S_%f")[:19]
     stem = _safe_stem(suggested_name or source_path.name)
     prefix = f"s{scene.scene_number:02d}_" if scene else ""
-    dest_ext = ".png" if (media_kind == "image" and ext != ".gif") else ext
-    dest = inbox_dir / f"{prefix}{stamp}_{stem}{dest_ext}"
-
-    if media_kind == "image" and dest_ext == ".png" and ext != ".png":
-        try:
-            _save_lossless_png(source_path, dest)
-            if move_source:
-                source_path.unlink(missing_ok=True)
-        except Exception:  # noqa: BLE001
-            dest = inbox_dir / f"{prefix}{stamp}_{stem}{ext}"
-            if move_source:
-                shutil.move(str(source_path), str(dest))
-            else:
-                shutil.copy2(str(source_path), str(dest))
+    # Preserve ORIGINAL native full-quality format & bytes (.png/.jpg/.webp/.gif/.mp4/.webm)
+    # — avoids broken Pillow re-encodes, color shifts, or unsupported WebP/AVIF conversions.
+    dest = inbox_dir / f"{prefix}{stamp}_{stem}{ext}"
+    if move_source:
+        shutil.move(str(source_path), str(dest))
     else:
-        if move_source:
-            shutil.move(str(source_path), str(dest))
-        else:
-            shutil.copy2(str(source_path), str(dest))
+        shutil.copy2(str(source_path), str(dest))
     try:
         dest.chmod(0o600)
     except OSError:
@@ -802,19 +810,21 @@ def retag_inbox_item(
 def handle_playwright_download(temp_file: Path, suggested_name: str | None = None) -> dict[str, Any]:
     """Thread-safe entry point invoked from BrowserRuntime when Chromium finishes a download.
 
-    Always preserves a properly named copy WITH its real magic-byte extension inside
-    `storage/downloads_captured/` so users can open photos/videos reliably even if no project
-    is active or the file was downloaded as an extensionless UUID.
+    Strictly validates media magic bytes (rejecting HTML/JSON error bodies and broken files
+    instead of saving them as `.bin`), preserves original native full-quality bytes without
+    forced re-encoding, and keeps a permanent readable copy in `storage/downloads_captured/`.
     """
     from app import db as app_db
 
     if not temp_file.exists() or temp_file.stat().st_size == 0:
+        temp_file.unlink(missing_ok=True)
         return {"imported": False, "reason": "empty_download"}
 
     media_kind, real_ext = detect_media_kind(temp_file)
-    if not real_ext:
-        orig_ext = Path(suggested_name or "").suffix.lower()
-        real_ext = orig_ext if orig_ext else ".bin"
+    if not media_kind or not real_ext:
+        logger.warning("Rejected non-media or corrupted Playwright download: %s", suggested_name or temp_file.name)
+        temp_file.unlink(missing_ok=True)
+        return {"imported": False, "skipped": True, "reason": "invalid_or_error_download"}
 
     captured_dir = settings.data_dir / "downloads_captured"
     captured_dir.mkdir(parents=True, exist_ok=True)
@@ -824,22 +834,13 @@ def handle_playwright_download(temp_file: Path, suggested_name: str | None = Non
         pass
     stamp = _utcnow().strftime("%Y%m%d_%H%M%S")
     stem = _safe_stem(suggested_name or temp_file.name)
-    permanent_ext = ".png" if (media_kind == "image" and real_ext in (".webp", ".avif", ".jpg")) else real_ext
-    permanent_copy = captured_dir / f"{stamp}_{stem}{permanent_ext}"
+    permanent_copy = captured_dir / f"{stamp}_{stem}{real_ext}"
 
     try:
-        if media_kind == "image" and permanent_ext == ".png" and real_ext != ".png":
-            _save_lossless_png(temp_file, permanent_copy)
-        else:
-            shutil.copy2(str(temp_file), str(permanent_copy))
+        shutil.copy2(str(temp_file), str(permanent_copy))
         permanent_copy.chmod(0o600)
-    except Exception:  # noqa: BLE001
-        permanent_copy = captured_dir / f"{stamp}_{stem}{real_ext}"
-        try:
-            shutil.copy2(str(temp_file), str(permanent_copy))
-            permanent_copy.chmod(0o600)
-        except Exception:  # noqa: BLE001
-            pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not save permanent copy of download: %s", exc)
 
     db = app_db.SessionLocal()
     try:
@@ -850,17 +851,16 @@ def handle_playwright_download(temp_file: Path, suggested_name: str | None = Non
             return {"imported": False, "reason": "no_project", "saved_path": str(permanent_copy)}
         res = ingest_file_to_project_inbox(
             db,
-            temp_file,
+            permanent_copy,
             project_id=project_id,
             scene_id=scene_id,
             source="playwright_download",
             suggested_name=f"{stem}{real_ext}",
-            move_source=True,
+            move_source=False,
         )
         res["saved_copy_path"] = str(permanent_copy)
-        # Ensure temp file is always cleaned up if ingest skipped it (e.g. duplicate)
-        if temp_file.exists():
-            temp_file.unlink(missing_ok=True)
+        # Clean up only the staging temp file — keep permanent_copy intact on disk!
+        temp_file.unlink(missing_ok=True)
         return res
     finally:
         db.close()

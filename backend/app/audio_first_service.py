@@ -21,6 +21,21 @@ BREATH_GAP_MS = 160  # tight 0.16s pause between scenes (zero dead air)
 MAX_AUTO_ADJUST_SPEED = 1.08
 MAX_OVERSHOOT_RATIO = 1.12  # <= 12% over target triggers gentle speed fit up to 1.08x
 
+VOICE_TONE_PRESETS: dict[str, dict[str, float]] = {
+    "HOOK_PUNCH": {"speed": 1.04, "lead_ms": 50, "gap_ms": 120},
+    "EMPATHETIC_MISTAKE": {"speed": 0.97, "lead_ms": 100, "gap_ms": 250},
+    "SLOW_TEACH": {"speed": 0.91, "lead_ms": 150, "gap_ms": 350},
+    "BREAKTHROUGH_LIFT": {"speed": 1.02, "lead_ms": 150, "gap_ms": 180},
+    "WARM_CLOSE": {"speed": 0.99, "lead_ms": 100, "gap_ms": 220},
+}
+
+MUSIC_CUE_TO_ENVELOPE: dict[str, dict[str, Any]] = {
+    "SUDDEN_HIT": {"mode": "SWELL", "db": -10.5, "mute_drop_sec": 0.0},
+    "SUBTLE_BED": {"mode": "REDUCE", "db": -20.0, "mute_drop_sec": 0.0},
+    "MUTE_DROP": {"mode": "MUTE_DROP", "db": -30.0, "mute_drop_sec": 0.35},
+    "ELEVATE_SWELL": {"mode": "SWELL", "db": -10.5, "mute_drop_sec": 0.0},
+}
+
 _ONES = (
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
     "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
@@ -69,7 +84,7 @@ def preprocess_tts_text(text: str, pronunciations: dict[str, str] | None = None)
     out = re.sub(r"\bvs\.?\b", "versus", out, flags=re.IGNORECASE)
     out = re.sub(r"\b(\d+)\s*(?:secs?|s)\b", lambda m: f"{_int_to_words(int(m.group(1)))} seconds", out, flags=re.IGNORECASE)
     out = re.sub(r"\b(\d+)\s*(?:mins?)\b", lambda m: f"{_int_to_words(int(m.group(1)))} minutes", out, flags=re.IGNORECASE)
-    out = re.sub(r"\breps?\b", "repetitions", out, flags=re.IGNORECASE)
+    # Keep "rep" / "reps" verbatim so spoken Kokoro audio matches .ass captions 1:1
 
     # 4. Expand decimals (2.5 -> two point five) and standalone integers (0..999)
     out = re.sub(
@@ -167,6 +182,8 @@ def run_audio_first_for_project(
                 "tempo_cue": str(s.get("tempo_cue") or "").strip(),
                 "pacing_mode": str(s.get("pacing_mode") or "NORMAL").upper(),
                 "music_envelope": str(s.get("music_envelope") or "REDUCE").upper(),
+                "music_cue": str(s.get("music_cue") or "").upper(),
+                "voice_tone": str(s.get("voice_tone") or "").upper(),
             }
             for s in pkt.scenes_json
         ]
@@ -179,6 +196,8 @@ def run_audio_first_for_project(
                 "tempo_cue": "",
                 "pacing_mode": "NORMAL",
                 "music_envelope": "REDUCE",
+                "music_cue": "",
+                "voice_tone": "",
             }
             for s in scenes_db
         ]
@@ -224,10 +243,20 @@ def run_audio_first_for_project(
         raw_txt = sc["text"]
         target_sec = max(1.0, float(sc["target_duration_sec"] or 5.0))
         pacing_mode = str(sc.get("pacing_mode") or "NORMAL").upper()
+        voice_tone = str(sc.get("voice_tone") or "").upper()
+        tone_cfg = VOICE_TONE_PRESETS.get(voice_tone)
         pacing_cfg = dict(pacing_presets.get(pacing_mode) or pacing_presets.get("NORMAL") or {})
-        scene_speed = float(speed_override if speed_override is not None else (pacing_cfg.get("speed") or base_speed))
-        scene_gap_ms = int(pacing_cfg.get("gap_ms") if pacing_cfg.get("gap_ms") is not None else BREATH_GAP_MS)
-        music_env = str(sc.get("music_envelope") or "REDUCE").upper()
+        if speed_override is not None:
+            scene_speed = float(speed_override)
+        elif tone_cfg:
+            scene_speed = float(tone_cfg["speed"])
+        else:
+            scene_speed = float(pacing_cfg.get("speed") or base_speed)
+        scene_lead_ms = int(tone_cfg["lead_ms"]) if tone_cfg else 0
+        scene_gap_ms = int(tone_cfg["gap_ms"]) if tone_cfg else int(pacing_cfg.get("gap_ms") if pacing_cfg.get("gap_ms") is not None else BREATH_GAP_MS)
+        music_cue = str(sc.get("music_cue") or "").upper()
+        cue_env = MUSIC_CUE_TO_ENVELOPE.get(music_cue)
+        music_env = cue_env["mode"] if cue_env else str(sc.get("music_envelope") or "REDUCE").upper()
         clean_txt = preprocess_tts_text(raw_txt, pronunciations)
 
         if not clean_txt:
@@ -246,6 +275,9 @@ def run_audio_first_for_project(
                     "speed_used": scene_speed,
                     "pacing_mode": pacing_mode,
                     "music_envelope": music_env,
+                    "music_cue": music_cue or "SUBTLE_BED",
+                    "voice_tone": voice_tone or "SLOW_TEACH",
+                    "lead_ms": scene_lead_ms,
                     "gap_after_ms": scene_gap_ms,
                     "cache_hit": False,
                     "fit_status": "SILENT",
@@ -304,6 +336,9 @@ def run_audio_first_for_project(
                 "speed_used": used_speed,
                 "pacing_mode": pacing_mode,
                 "music_envelope": music_env,
+                "music_cue": music_cue or "SUBTLE_BED",
+                "voice_tone": voice_tone or "SLOW_TEACH",
+                "lead_ms": scene_lead_ms,
                 "gap_after_ms": scene_gap_ms,
                 "cache_hit": hit,
                 "fit_status": fit_status,

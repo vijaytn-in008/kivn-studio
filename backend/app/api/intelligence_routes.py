@@ -279,7 +279,7 @@ def create_research_brief(payload: ResearchCreateIn, db: Session = Depends(get_d
 class QuickResearchPromptIn(BaseModel):
     channel_id: int | None = None
     topic: str = Field(min_length=2, max_length=25000)
-    mode: str = "viral_and_competitor"  # viral_and_competitor | viral_only | channel_brain | custom_prompt | competitor | ideas | competitor_and_ideas
+    mode: str = "viral_and_competitor"  # topic_discovery | competitor_teardown | viral_and_competitor | viral_only | channel_brain | custom_prompt | competitor | ideas | competitor_and_ideas
     idea_count: int = Field(default=10, ge=1, le=20)
     video_format: str = "short"
     target_service: str = "gemini"  # chatgpt | gemini | claude
@@ -300,7 +300,9 @@ def build_quick_research_prompt(payload: QuickResearchPromptIn, db: Session = De
     vkit = dict(brain.visual_kit or {}) if brain else {}
     chars = vkit.get("characters") or []
     char_summary = f"{chars[0].get('handle', '')}: {chars[0].get('identity_lock', '')}".strip(" :") if chars else ""
-    saved_patterns = [str(p).strip() for p in (bible.get("researched_patterns") or []) if str(p).strip()]
+    from app.brain_service import get_active_researched_patterns
+
+    saved_patterns = get_active_researched_patterns(bible)
 
     ch_name = channel.name if channel else "Kivn Studio Channel"
     niche = channel.niche if channel else "Beginner-friendly, no-equipment calisthenics"
@@ -334,7 +336,51 @@ def build_quick_research_prompt(payload: QuickResearchPromptIn, db: Session = De
 
     blocks: list[str] = []
 
-    if mode == "viral_and_competitor":
+    if mode == "competitor_teardown":
+        blocks.append(
+            "### Competitor Teardown (AI-Driven / Animated / Faceless Accounts — REVIEW_ONLY, NO fake stats)\n"
+            "Analyze high-view / high-retention outlier videos in our niche. Mark any view count or publish window you cannot verify explicitly as `unverified`.\n"
+            "Return ONLY valid JSON with all 9 structured fields and tag EVERY takeaway `adapt_recommended` or `skip_for_brand`:\n"
+            "```json\n"
+            "{\n"
+            '  "teardowns": [\n'
+            "    {\n"
+            '      "title": "...",\n'
+            '      "channel_name": "...",\n'
+            '      "url": "...",\n'
+            '      "views": "unverified",\n'
+            '      "publish_window": "unverified",\n'
+            '      "account_style": "e.g., AI faceless 2D anatomy animation",\n'
+            '      "video_length_sec": 30,\n'
+            '      "avg_cut_sec": 2.1,\n'
+            '      "hook_0_2s_visual": "Exact visual opening action",\n'
+            '      "hook_0_2s_spoken": "Exact spoken opening line",\n'
+            '      "coaching_cues_style": "How cues & fixes are phrased and timed",\n'
+            '      "visual_overlays_used": "Arrows, dashed lines, split screen, pills",\n'
+            '      "audio_music_arc": "Swell on hook, duck on cues, mute drop before fix",\n'
+            '      "adaptable_takeaways": [\n'
+            '        {"text": "...", "tag": "adapt_recommended", "rationale": "..."},\n'
+            '        {"text": "...", "tag": "skip_for_brand", "rationale": "..."}\n'
+            "      ]\n"
+            "    }\n"
+            "  ],\n"
+            '  "implementable_for_channel": [\n'
+            '    {"pattern_name": "...", "evidence_from_teardown": "...", "how_to_adapt_for_channel": "...", "editing_and_audio_rule": "...", "tag": "adapt_recommended"}\n'
+            "  ],\n"
+            '  "shortlisted_topics": [\n'
+            '    {"title": "...", "hook": "...", "teaching_point": "...", "why_it_fits": "..."}\n'
+            "  ]\n"
+            "}\n"
+            "```"
+        )
+    elif mode == "topic_discovery":
+        blocks.append(
+            "### Topic Discovery (Fresh Original Angles — NO repeats, NO fake stats)\n"
+            "- Discover fresh high-intent topics our channel has NOT covered yet.\n"
+            "- Focus on searchable mistake/fix phrasing, frame-1 visual clarity, and beginner value.\n"
+            "- Mark any view count or trend metric you cannot verify explicitly as `unverified`."
+        )
+    elif mode == "viral_and_competitor":
         blocks.append(
             "### Part 1 — Viral Outlier Shorts & Competitor Breakdown (NO fake stats)\n"
             "- List recent viral outlier formats/topics + key competitors in our niche (mark any unverified views/dates as `unverified`).\n"
@@ -373,7 +419,7 @@ def build_quick_research_prompt(payload: QuickResearchPromptIn, db: Session = De
             "- Beginner gaps & what to adapt ethically."
         )
 
-    if mode in ("ideas", "competitor_and_ideas", "viral_and_competitor", "viral_only"):
+    if mode in ("topic_discovery", "ideas", "competitor_and_ideas", "viral_and_competitor", "viral_only"):
         extra_long = ',\n      "chapters": ["0:00 Hook", "0:45 Core"],\n      "stock_queries": ["wide shot home workout"]' if is_long else ""
         blocks.append(f"""### Part 2 — {payload.idea_count} Concepts ({fmt_label}) — STRICT JSON ONLY
 ```json
@@ -417,7 +463,7 @@ Rules: No invented stats/medical claims (mark unseen metrics `unverified`). Keep
         "prompt": prompt,
         "mode": mode,
         "target_service": payload.target_service if payload.target_service in ("chatgpt", "gemini", "claude") else "gemini",
-        "idea_count": payload.idea_count if mode in ("ideas", "competitor_and_ideas", "viral_and_competitor", "viral_only") else 0,
+        "idea_count": payload.idea_count if mode in ("topic_discovery", "ideas", "competitor_and_ideas", "viral_and_competitor", "viral_only") else 0,
         "note": "Save findings directly into Channel Brain (to feed future Gemini/ChatGPT/Claude runs) or import concepts into Ideas.",
     }
 
@@ -1108,7 +1154,7 @@ def run_browser_intelligence_task(payload: BrowserRunIn, db: Session = Depends(g
             call_kwargs["reference_image_paths"] = ref_paths
         res = adapters[payload.service_key](payload.prompt_text, **call_kwargs)
     except AccountAccessDenied as exc:
-        if not (payload.auto_fallback and fallback_services):
+        if not (payload.auto_fallback and (fallback_services or fallback_account)):
             task.status = "FAILED"
             task.error_message = str(exc)
             task.finished_at = _utcnow()
@@ -1128,27 +1174,67 @@ def run_browser_intelligence_task(payload: BrowserRunIn, db: Session = Depends(g
         if res is not None and isinstance(res.data, dict)
         else primary_account
     ) or primary_account
+    # Never auto-switch away if EXTRACTION_TIMEOUT happened while AI had already started streaming!
+    started_streaming = bool(
+        res is not None
+        and isinstance(res.data, dict)
+        and res.data.get("started_streaming")
+    )
     should_try_fallback = payload.auto_fallback and (
         primary_denied is not None
         or (
             res is not None
             and res.status == "PAUSED_FOR_HUMAN"
-            and res.pause_reason in ("EXTRACTION_TIMEOUT", "SITE_ERROR", "LIMIT_REACHED", "UI_CHANGED")
+            and (
+                res.pause_reason in ("LIMIT_REACHED", "SITE_ERROR", "LOGIN_REQUIRED", "CHALLENGE_DETECTED", "UI_CHANGED")
+                or (res.pause_reason == "EXTRACTION_TIMEOUT" and not started_streaming)
+            )
         )
     )
+    fallback_attempts_tried: list[dict[str, Any]] = []
     if should_try_fallback:
-        for alt_service in fallback_services:
-            if alt_service == payload.service_key and fallback_account == primary_account:
+        # Smart Fallback Order:
+        # 1. Try fallback AI service(s) on the SAME account first (no browser restart!)
+        # 2. On limit/error (or if same-account fallbacks fail), try fallback_account (primary service first, then fallbacks)
+        fallback_attempts: list[tuple[str, str | None]] = []
+        if primary_denied is None:
+            for alt_service in fallback_services:
+                if alt_service != payload.service_key:
+                    fallback_attempts.append((alt_service, primary_account))
+        if fallback_account and fallback_account != primary_account:
+            fallback_attempts.append((payload.service_key, fallback_account))
+            for alt_service in fallback_services:
+                fallback_attempts.append((alt_service, fallback_account))
+        elif not fallback_account:
+            for alt_service in fallback_services:
+                if (alt_service, None) not in fallback_attempts and alt_service != payload.service_key:
+                    fallback_attempts.append((alt_service, None))
+
+        seen_pairs: set[tuple[str, str | None]] = set()
+        for alt_service, alt_account in fallback_attempts:
+            pair = (alt_service, alt_account)
+            if pair in seen_pairs or pair == (payload.service_key, primary_account):
                 continue
+            seen_pairs.add(pair)
             try:
-                fb_kwargs: dict[str, Any] = {"account_key": fallback_account}
+                fb_kwargs: dict[str, Any] = {"account_key": alt_account}
                 if ref_paths:
                     fb_kwargs["reference_image_paths"] = ref_paths
                 alt_res = adapters[alt_service](payload.prompt_text, **fb_kwargs)
             except AccountAccessDenied:
+                fallback_attempts_tried.append({"service": alt_service, "account": alt_account, "status": "ACCESS_DENIED"})
                 continue
             except Exception:  # noqa: BLE001
+                fallback_attempts_tried.append({"service": alt_service, "account": alt_account, "status": "ERROR"})
                 continue
+            fallback_attempts_tried.append(
+                {
+                    "service": alt_service,
+                    "account": alt_account,
+                    "status": alt_res.status,
+                    "pause_reason": alt_res.pause_reason,
+                }
+            )
             pause_tag = "ACCESS_DENIED" if primary_denied else (res.pause_reason if res else "ERROR")
             db.add(
                 AgentLog(
@@ -1157,8 +1243,8 @@ def run_browser_intelligence_task(payload: BrowserRunIn, db: Session = Depends(g
                     level="INFO",
                     adapter=f"{alt_service}_browser_adapter",
                     message=(
-                        f"Auto-fallback {payload.service_key} ({pause_tag}) → "
-                        f"{alt_service} (account={fallback_account or 'default'}): {alt_res.status}."
+                        f"Smart fallback {payload.service_key} ({pause_tag}) → "
+                        f"{alt_service} (account={alt_account or 'default'}): {alt_res.status}."
                     ),
                 )
             )
@@ -1168,8 +1254,8 @@ def run_browser_intelligence_task(payload: BrowserRunIn, db: Session = Depends(g
                 used_account = (
                     (alt_res.data or {}).get("account_key")
                     if isinstance(alt_res.data, dict)
-                    else fallback_account
-                ) or fallback_account
+                    else alt_account
+                ) or alt_account
                 if alt_res.status == "SUCCEEDED":
                     break
 
@@ -1198,6 +1284,8 @@ def run_browser_intelligence_task(payload: BrowserRunIn, db: Session = Depends(g
     result_data["fallback_triggered"] = (used_service != payload.service_key) or (
         used_account is not None and primary_account is not None and used_account != primary_account
     )
+    if fallback_attempts_tried:
+        result_data["fallback_attempts"] = fallback_attempts_tried
 
     task.status = res.status
     task.pause_reason = res.pause_reason

@@ -296,6 +296,30 @@ export function EmotionsPackSection({ channelId, emotions, onRefresh, onNotice }
                     />
                   </label>
                   <button
+                    className="btn ghost sm"
+                    disabled={busy !== null}
+                    title="Reset prompt & facial cues to plain-English phone-readable default (keeps uploaded image!)"
+                    onClick={async () => {
+                      setBusy(`rst-${em.emotion_key}`);
+                      try {
+                        await apiSend(`/api/brain/channels/${channelId}/emotions/${encodeURIComponent(em.emotion_key)}/reset-prompt`, "POST");
+                        setDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next[em.emotion_key];
+                          return next;
+                        });
+                        onNotice("ok", `Reset default prompt for '${card.label}' (uploaded image preserved).`);
+                        await onRefresh();
+                      } catch (err) {
+                        onNotice("error", err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                  >
+                    Reset Default Prompt
+                  </button>
+                  <button
                     className="btn sm"
                     disabled={busy !== null || em.status === "APPROVED"}
                     onClick={() => void approveEmotion(em.emotion_key)}

@@ -1,3 +1,28 @@
+# Internal docs & private prompts
+docs/
+prompts/
+*.prompt.md
+*.prompt.txt
+*prompt*.txt
+pending-log.md
+manual-test-log.md
+architecture.md
+
+# Local backups, runtime storage, media, secrets & DBs
+kivn_backup_*/
+data/
+storage/
+uploads/
+renders/
+outputs/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+
 # Secrets & environment
 .env
 .env.*
@@ -8,26 +33,34 @@ secrets/
 client_secret*.json
 token*.json
 
-# Runtime storage (media, DB, logs, authenticated browser profiles)
-storage/
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-*.db
-*.db-wal
-*.db-shm
-
-# Python
+# Python & Node environments
 .venv/
+venv/
 __pycache__/
 *.py[cod]
+*.pyc
 .pytest_cache/
 *.egg-info/
-
-# Node / Frontend
 frontend/node_modules/
 frontend/dist/
 npm-debug.log*
+
+# Browser automation profiles & caches
+*chromium*
+*playwright*
+*browser_profile*
+cookies*
+
+# Generated media & captions
+*.mp4
+*.wav
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.ass
+*.srt
 
 # OS / Editor
 .DS_Store

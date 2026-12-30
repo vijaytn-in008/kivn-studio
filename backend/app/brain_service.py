@@ -695,27 +695,119 @@ def _seed_calkith_domain_and_memory(db: Session, channel: Channel) -> str:
     return " ".join(notes)
 
 
+_HEX_PLAIN_MAP: dict[str, str] = {
+    "#f4f3ee": "warm off-white sketchbook paper",
+    "#f5f5f0": "bright chalk white",
+    "#ffffff": "clean paper white",
+    "#e2e1dc": "soft warm paper grey",
+    "#c8c9c5": "soft light graphite grey",
+    "#8e908b": "fine light graphite",
+    "#242623": "deep heavy charcoal",
+    "#191b18": "deep charcoal ink",
+    "#050505": "matte pitch-black scratchboard",
+    "#090a0c": "matte pitch-black background",
+}
+
+
+def sanitize_ai_visual_prompt(text: str, *, append_negatives: bool = True) -> str:
+    """Sanitize prompts sent ONLY to Flow / ChatGPT Images (never alters FFmpeg/CSS colors).
+
+    - Replaces #XXXXXX hex codes with plain English color descriptions.
+    - Replaces pencil grade tokens (2H, 6B, HB, 4B) with plain English so generators never print '2H' in margins.
+    - Strips border words ('card surface', 'pencil framing lines', 'crisp white card').
+    - Appends clean negative directive against text/numbers/hex/border boxes.
+    """
+    out = (text or "").strip()
+    if not out:
+        return ""
+    for hx, label in _HEX_PLAIN_MAP.items():
+        out = re.sub(re.escape(hx), label, out, flags=re.IGNORECASE)
+    out = re.sub(r"#[0-9a-fA-F]{3,8}\b", "", out)
+    out = re.sub(r"\b2H\b", "fine light", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b6B\b", "bold dark charcoal", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b4B\b", "rich dark charcoal", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bHB\b", "medium graphite", out, flags=re.IGNORECASE)
+    for phrase in (
+        r"\bcard surface\b",
+        r"\bpencil framing lines?\b",
+        r"\bcrisp white card\b",
+        r"\bwhite card border\b",
+    ):
+        out = re.sub(phrase, "", out, flags=re.IGNORECASE)
+    out = re.sub(r"\(\s*\)", "", out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    out = re.sub(r"\s+([,.;:])", r"\1", out)
+    if append_negatives and "no margin labels" not in out.lower():
+        out = f"{out} no text, no numbers, no hex codes, no border box, no margin labels."
+    return out
+
+
+DEFAULT_CALKITH_MUSIC_PRESETS: list[dict[str, Any]] = [
+    {
+        "preset_key": "hook_to_payoff_arc",
+        "title": "Hook-to-Payoff Coaching Arc",
+        "track_role": "primary_bed",
+        "duration_sec": 40,
+        "bpm": 108,
+        "mood": "sharp hook -> subtle bed -> confident swell",
+        "prompt": (
+            "Strictly instrumental, zero vocals, no singing, no spoken words. ~40 seconds, 108 BPM. "
+            "Sharp percussive hook hit for seconds 0 to 3 to catch scrollers immediately, smooth drop into a subtle "
+            "muted low-volume lo-fi drum and warm sub-bass coaching bed with wide midrange space for a male voiceover, "
+            "then a crisp 1-second riser into a bright confident rhythmic swell for the final 10 seconds. Clean ending fade."
+        ),
+    },
+    {
+        "preset_key": "subtle_focus_bed",
+        "title": "Subtle Focus Coaching Bed",
+        "track_role": "primary_bed",
+        "duration_sec": 40,
+        "bpm": 96,
+        "mood": "calm spacious muted pulse",
+        "prompt": (
+            "Strictly instrumental, zero vocals, no singing, no spoken words. ~40 seconds, 96 BPM. "
+            "Calm, spacious muted kick, light finger-snap percussion, and gentle warm bass pulse leaving maximum "
+            "headroom for a grounded male coaching voice, with a subtle confident lift in the last 8 seconds. Clean fade."
+        ),
+    },
+    {
+        "preset_key": "sudden_elevation_swell",
+        "title": "Sudden Elevation Breakthrough Stinger",
+        "track_role": "elevation_stinger",
+        "duration_sec": 15,
+        "bpm": 112,
+        "mood": "crisp riser -> confident drop",
+        "prompt": (
+            "Strictly instrumental, zero vocals, no singing, no spoken words. ~15 seconds, 112 BPM. "
+            "Crisp 1-second reverse-cymbal riser into an instant, punchy, confident minimalist beat drop designed "
+            "for the exact breakthrough cue when the exercise fix clicks. Tight, clean tail."
+        ),
+    },
+]
+
+
 def _make_calkith_emotion_prompt(label: str, facial_cues: str, body_cues: str) -> str:
-    return (
-        "Create a monochrome pencil-and-charcoal character expression reference portrait using the EXACT same "
-        "character, face shape, hair, and clothing from the attached approved front-standing reference image "
+    raw = (
+        "Create a bold, high-contrast monochrome graphite-and-charcoal character expression portrait using the EXACT same "
+        "character, face shape, hair, and shorts from the attached approved front-standing reference image "
         "(strictly black-and-white graphite sketch on clean warm off-white sketchbook paper, zero color accents). "
-        f"Expression: {label}. Facial cues: {facial_cues} Body posture cues: {body_cues} "
-        "Head-and-shoulders framing, crisp light pencil contours, bold charcoal shading around expressive brow, eyes, "
-        "and jawline. Keep background plain and uncluttered. No text, no watermarks, no extra characters."
+        f"Expression: {label}. Exaggerated phone-readable facial details: {facial_cues} Body energy: {body_cues} "
+        "Tight head-and-shoulders framing, expressive strong brow ridges, deep charcoal eye and jaw shadows so the "
+        "emotion reads instantaneously on a small mobile screen. Plain uncluttered background."
     )
+    return sanitize_ai_visual_prompt(raw, append_negatives=True)
 
 
 DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "angry",
         "label": "Angry",
-        "facial_cues": "Furrowed heavy brows, intense narrowed eyes, tight clenched jaw, flared nostrils.",
-        "body_cues": "Tense neck and shoulders.",
+        "facial_cues": "Steeply angled heavy dark brows crashed down low, fierce narrowed glaring eyes with sharp lower-lid tension, flared nostrils, jaw locked hard with snarling clenched teeth and deep furrowed vertical lines between brows.",
+        "body_cues": "Rigid neck cords and squared tensed shoulders.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Angry",
-            "Furrowed heavy brows, intense narrowed eyes, tight clenched jaw, flared nostrils.",
-            "Tense neck and shoulders.",
+            "Steeply angled heavy dark brows crashed down low, fierce narrowed glaring eyes with sharp lower-lid tension, flared nostrils, jaw locked hard with snarling clenched teeth and deep furrowed vertical lines between brows.",
+            "Rigid neck cords and squared tensed shoulders.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -723,12 +815,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "sad",
         "label": "Sad",
-        "facial_cues": "Inner eyebrows tilted upward, heavy downcast eyes, slight frown.",
-        "body_cues": "Slumped shoulders, low defeated head angle.",
+        "facial_cues": "Strongly upturned inner eyebrows creating deep forehead creases, heavy glassy downcast eyelids, slumped outer eye corners, unmistakable downturned frown with tight chin dimple and dark shadowed cheekbones.",
+        "body_cues": "Collapsed drooping shoulders and bowed defeated head angle.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Sad",
-            "Inner eyebrows tilted upward, heavy downcast eyes, slight frown.",
-            "Slumped shoulders, low defeated head angle.",
+            "Strongly upturned inner eyebrows creating deep forehead creases, heavy glassy downcast eyelids, slumped outer eye corners, unmistakable downturned frown with tight chin dimple and dark shadowed cheekbones.",
+            "Collapsed drooping shoulders and bowed defeated head angle.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -736,12 +828,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "grief",
         "label": "Grief",
-        "facial_cues": "Deeply strained eyes, pinched inner brow, parted trembling lips, hollow exhausted expression.",
-        "body_cues": "Head bowed slightly forward with heavy hunched posture.",
+        "facial_cues": "Deeply pinched inner brows pulled sharply upward, raw strained glistening eyes squeezed half-shut, hollow shadowed cheeks, parted trembling lips exhaling weakly, stark dark charcoal under-eye hollows.",
+        "body_cues": "Heavy hunched upper back with head bowed deeply forward.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Grief",
-            "Deeply strained eyes, pinched inner brow, parted trembling lips, hollow exhausted expression.",
-            "Head bowed slightly forward with heavy hunched posture.",
+            "Deeply pinched inner brows pulled sharply upward, raw strained glistening eyes squeezed half-shut, hollow shadowed cheeks, parted trembling lips exhaling weakly, stark dark charcoal under-eye hollows.",
+            "Heavy hunched upper back with head bowed deeply forward.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -749,12 +841,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "relaxed_relief",
         "label": "Relaxed Relief",
-        "facial_cues": "Softened relaxed brow, gentle exhaling mouth, eyes easing open calmly.",
-        "body_cues": "Shoulders dropping down away from ears.",
+        "facial_cues": "Noticeably lifted smoothed-out forehead, soft gently curving closed eyelids easing open in relief, calm uncreased cheek lines, relaxed slightly parted lips letting out a big smooth exhale.",
+        "body_cues": "Shoulders visibly dropping low away from ears in ease.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Relaxed Relief",
-            "Softened relaxed brow, gentle exhaling mouth, eyes easing open calmly.",
-            "Shoulders dropping down away from ears.",
+            "Noticeably lifted smoothed-out forehead, soft gently curving closed eyelids easing open in relief, calm uncreased cheek lines, relaxed slightly parted lips letting out a big smooth exhale.",
+            "Shoulders visibly dropping low away from ears in ease.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -762,12 +854,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "high_dopamine",
         "label": "High Dopamine",
-        "facial_cues": "Bright wide-awake intense eyes, electric confident grin, lifted chin.",
-        "body_cues": "Energized upright chest-open posture showing peak breakthrough rush.",
+        "facial_cues": "Electric wide-awake sparkling eyes with crisp white rim highlights, arched triumphant brows, broad unmistakable confident grin lifting both cheeks high, strong squared jawline and lifted chin.",
+        "body_cues": "Energized tall chest-open breakthrough stance.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "High Dopamine",
-            "Bright wide-awake intense eyes, electric confident grin, lifted chin.",
-            "Energized upright chest-open posture showing peak breakthrough rush.",
+            "Electric wide-awake sparkling eyes with crisp white rim highlights, arched triumphant brows, broad unmistakable confident grin lifting both cheeks high, strong squared jawline and lifted chin.",
+            "Energized tall chest-open breakthrough stance.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -775,12 +867,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "frustration",
         "label": "Frustration",
-        "facial_cues": "Tightly knit brows, squinting strained eyes, grimacing clenched teeth, wrinkled nose bridge.",
-        "body_cues": "Stiff agitated shoulders struggling with form.",
+        "facial_cues": "Sharply knit knotted brows squeezed tight, hard squinting strained eyes with crow-feet wrinkles, scowling nose bridge creases, grimacing clenched bared teeth with pulled-back mouth corners and heavy jaw tension.",
+        "body_cues": "Tight hunched agitated shoulders fighting hard against bad form.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Frustration",
-            "Tightly knit brows, squinting strained eyes, grimacing clenched teeth, wrinkled nose bridge.",
-            "Stiff agitated shoulders struggling with form.",
+            "Sharply knit knotted brows squeezed tight, hard squinting strained eyes with crow-feet wrinkles, scowling nose bridge creases, grimacing clenched bared teeth with pulled-back mouth corners and heavy jaw tension.",
+            "Tight hunched agitated shoulders fighting hard against bad form.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -788,12 +880,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "tired",
         "label": "Tired",
-        "facial_cues": "Heavy half-closed eyelids, slight slack jaw, subtle sweat and fatigue lines under eyes, slow labored exhale.",
-        "body_cues": "Drooping posture.",
+        "facial_cues": "Very heavy drooping half-closed eyelids, dark bold fatigue hatches under eyes, slack slightly open mouth exhaling heavily, wiped-out brow lines, crisp beaded sweat drops on temple and cheek.",
+        "body_cues": "Sagging exhausted posture with low heavy head.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Tired",
-            "Heavy half-closed eyelids, slight slack jaw, subtle sweat and fatigue lines under eyes, slow labored exhale.",
-            "Drooping posture.",
+            "Very heavy drooping half-closed eyelids, dark bold fatigue hatches under eyes, slack slightly open mouth exhaling heavily, wiped-out brow lines, crisp beaded sweat drops on temple and cheek.",
+            "Sagging exhausted posture with low heavy head.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -801,12 +893,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "little_happy",
         "label": "Little Happy",
-        "facial_cues": "Warm friendly eyes, relaxed forehead, subtle understated closed-lip half-smile.",
-        "body_cues": "Easy confident posture with a calm approving nod.",
+        "facial_cues": "Warm crinkled smiling eyes, smooth open relaxed brow, unmistakable friendly asymmetric closed-lip half-smile lifting one corner warmly with clean cheekbone shading.",
+        "body_cues": "Easy grounded athletic posture with a calm approving nod.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Little Happy",
-            "Warm friendly eyes, relaxed forehead, subtle understated closed-lip half-smile.",
-            "Easy confident posture with a calm approving nod.",
+            "Warm crinkled smiling eyes, smooth open relaxed brow, unmistakable friendly asymmetric closed-lip half-smile lifting one corner warmly with clean cheekbone shading.",
+            "Easy grounded athletic posture with a calm approving nod.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -814,12 +906,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "surprised",
         "label": "Surprised",
-        "facial_cues": "Raised eyebrows, widened alert eyes, slightly parted mouth.",
-        "body_cues": "Subtle backward lean of genuine realization.",
+        "facial_cues": "Dramatically high-arched raised eyebrows with horizontal forehead lines, wide alert round eyes showing crisp white sclera, parted rounded O-shaped mouth of instant realization.",
+        "body_cues": "Quick subtle lean-back pause of sudden discovery.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Surprised",
-            "Raised eyebrows, widened alert eyes, slightly parted mouth.",
-            "Subtle backward lean of genuine realization.",
+            "Dramatically high-arched raised eyebrows with horizontal forehead lines, wide alert round eyes showing crisp white sclera, parted rounded O-shaped mouth of instant realization.",
+            "Quick subtle lean-back pause of sudden discovery.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -827,12 +919,12 @@ DEFAULT_CALKITH_EMOTIONS: list[dict[str, Any]] = [
     {
         "emotion_key": "excitement",
         "label": "Excitement",
-        "facial_cues": "Bright energized eyes, raised cheeks, open enthusiastic smile.",
-        "body_cues": "Forward-leaning ready-to-train energy.",
+        "facial_cues": "Bright wide energized eyes, boldly raised cheeks, dynamic wide-open enthusiastic smile with high expressive eyebrows and crisp bright highlights.",
+        "body_cues": "Forward-leaning springy ready-to-train energy.",
         "generation_prompt": _make_calkith_emotion_prompt(
             "Excitement",
-            "Bright energized eyes, raised cheeks, open enthusiastic smile.",
-            "Forward-leaning ready-to-train energy.",
+            "Bright wide energized eyes, boldly raised cheeks, dynamic wide-open enthusiastic smile with high expressive eyebrows and crisp bright highlights.",
+            "Forward-leaning springy ready-to-train energy.",
         ),
         "reference_image_asset_id": None,
         "status": "PENDING",
@@ -886,8 +978,49 @@ def normalize_emotions_list(raw: Any, *, is_calkith: bool = False) -> list[dict[
     return out
 
 
-def format_emotion_flow_cues(brain: ChannelBrain | None, emotion_key: str, intensity: str = "moderate") -> str:
-    """Plain-English (zero #HEX) facial + body cue snippet for Google Flow prompts."""
+FLOOR_ACTIVE_EXERCISE_TOKENS = (
+    "floor_prone_supine",
+    "floor",
+    "bridge",
+    "plank",
+    "push-up",
+    "pushup",
+    "squat",
+    "lunge",
+    "hollow",
+    "dead bug",
+    "crunch",
+    "dip",
+    "row",
+    "slide",
+    "hanging",
+    "pull-up",
+    "pullup",
+    "lie flat",
+    "lying",
+    "mat",
+)
+
+
+def is_floor_or_active_exercise(layout_ref: str = "", exercise_name: str = "", scene_text: str = "") -> bool:
+    blob = f"{layout_ref} {exercise_name} {scene_text}".lower()
+    return any(tok in blob for tok in FLOOR_ACTIVE_EXERCISE_TOKENS)
+
+
+def format_emotion_flow_cues(
+    brain: ChannelBrain | None,
+    emotion_key: str,
+    intensity: str = "moderate",
+    *,
+    layout_ref: str = "",
+    exercise_name: str = "",
+    scene_text: str = "",
+) -> str:
+    """Plain-English facial cue snippet for Google Flow prompts.
+
+    For active exercise / floor scenes, strips standing `body_cues` so emotions NEVER
+    lift the character's head off the mat or break exercise posture.
+    """
     if not brain or not emotion_key:
         return ""
     ek = re.sub(r"[^a-z0-9_]+", "_", emotion_key.strip().lower()).strip("_")
@@ -897,13 +1030,19 @@ def format_emotion_flow_cues(brain: ChannelBrain | None, emotion_key: str, inten
         return ""
     lvl = str(intensity or "moderate").strip().lower()
     mod = EMOTION_INTENSITY_MODIFIERS.get(lvl, EMOTION_INTENSITY_MODIFIERS["moderate"])
-    facial = _strip_hex_codes(str(card.get("facial_cues") or ""))
-    body = _strip_hex_codes(str(card.get("body_cues") or ""))
-    parts = [f"{mod} ({card.get('label') or ek}):"]
-    if facial:
-        parts.append(facial)
-    if body:
-        parts.append(body)
+    facial = sanitize_ai_visual_prompt(str(card.get("facial_cues") or ""), append_negatives=False)
+    body = sanitize_ai_visual_prompt(str(card.get("body_cues") or ""), append_negatives=False)
+    floor_safe = is_floor_or_active_exercise(layout_ref, exercise_name, scene_text)
+    if floor_safe:
+        parts = [f"{mod} ({card.get('label') or ek} — FACE ONLY, keep head/body locked to exercise position):"]
+        if facial:
+            parts.append(facial)
+    else:
+        parts = [f"{mod} ({card.get('label') or ek}):"]
+        if facial:
+            parts.append(facial)
+        if body:
+            parts.append(body)
     return " ".join(parts).strip()
 
 
@@ -1642,13 +1781,20 @@ def assemble_stage_prompt(
     char_summary = f"{chars[0].get('handle', '')}: {chars[0].get('identity_lock', '')}".strip() if chars else "None"
     env_summary = " | ".join(vkit.get("environments") or []) or "Standard channel backdrop"
     asset_catalog = ", ".join(f"{a.name} [{a.asset_type}]" for a in approved_assets[:10]) or "Pre-default Visual Kit text/ref locks"
-    researched_patterns = [str(p).strip() for p in (bible.get("researched_patterns") or []) if str(p).strip()]
+    researched_patterns = get_active_researched_patterns(bible)
     accepted_research_notes = [
         r.proposed_rule or r.reason
         for r in accepted_rules
-        if r.event_type == "research_note" and (r.proposed_rule or r.reason)
+        if r.event_type == "research_note" and r.status == "ACCEPTED" and (r.proposed_rule or r.reason)
     ]
-    research_block = "; ".join((researched_patterns + accepted_research_notes)[:6])
+    seen_rb: set[str] = set()
+    merged_rb: list[str] = []
+    for txt in researched_patterns + accepted_research_notes:
+        low = txt.strip().lower()
+        if low and low not in seen_rb:
+            seen_rb.add(low)
+            merged_rb.append(txt.strip())
+    research_block = "; ".join(merged_rb[:8])
 
     sections: list[str] = [
         f"### Channel Standards Block: {channel.name} ({channel.niche}) • Stage: {stage.upper()}",
@@ -1712,13 +1858,21 @@ def assemble_stage_prompt(
         sections.append(
             "**Required Engaging Scene Parameters (ALL Mandatory):**\n"
             "1. `environment`: Locked consistent setting from Pre-Default Environment.\n"
-            "2. `subject_action`: Explicit subject movement (start pose -> motion -> end pose + tempo_cue).\n"
-            "3. `camera_angle` & spatial continuity: Consistent angles across scenes without breaking eye-line/side orientation.\n"
-            "4. `elevation`: Exact camera height/elevation (e.g., `floor_level`, `eye_level`, `low_angle_15_up`, `high_45_down`, `overhead_top_down`).\n"
+            "2. **Cinematic Orbital Camera System (ALL 4 fields required on every scene):**\n"
+            "   - `camera_start_angle`: `front_center` | `front_left_45` | `front_right_45` | `side_profile_left` | `side_profile_right` | `back_left_45` | `back_right_45` | `back_view` | `tight_joint_closeup` | `overhead_top_down` | `split_comparison`\n"
+            "   - `camera_movement`: `locked_static` | `slow_push_in` | `smooth_pull_back` | `smooth_orbit_left_45` | `smooth_orbit_right_45` | `smooth_orbit_left_90` | `smooth_orbit_right_90` | `gentle_vertical_pan` | `subtle_horizontal_track`\n"
+            "   - `camera_end_angle`: same enum as `camera_start_angle` (MUST differ from `camera_start_angle` on orbital moves, NEVER exceeding 90° in one clip).\n"
+            "   - `camera_speed`: `very_slow_steady` | `smooth_cinematic`\n"
+            "   Use smooth 45°-90° orbital gimbal arcs on multi-plane movements (push-ups, pull-ups, squats) to reveal two planes mid-rep, and `locked_static` or `slow_push_in` on precision alignment checks.\n"
+            "3. **Strict Plain-English Subject Placement (ALL required per exercise scene; no vague clinical terms alone):** "
+            "`exercise_name`, `body_orientation`, `head_and_neck_placement`, `arms_and_hands_placement`, `legs_and_feet_placement`, "
+            "`glued_contact_points`, `forbidden_movements`, `start_motion_end`, and `sketch_art_cue`.\n"
+            "4. `elevation`: Exact camera height/elevation (`floor_level`, `eye_level`, `low_angle_15_up`, `high_45_down`, `overhead_top_down`).\n"
             "5. `hook_placement` / where the hook lands (e.g., `Frame 1 (0.0s-2.5s)` visual & spoken hook).\n"
-            "6. `cut_and_edit_plan` (`scene_to_scene_transition`): Different engaging cuts/edits before each video clip (hard cut on beat, zoom punch-in, wrong-vs-right contrast split, diagram card interrupt).\n"
+            "6. `cut_and_edit_plan` (`scene_to_scene_transition`): Different engaging cuts/edits before each video clip.\n"
             "7. `narrator_with_assets` + `narration`: How the narrator explains using our Pre-Default Approved Assets, matched in voice tone & seconds.\n"
-            "8. `pacing_mode` (`ELEVATE` | `NORMAL` | `SLOW_TEACH`) & `music_envelope` (`SWELL` | `REDUCE` | `DROP_SILENT`).\n"
+            "8. `music_cue` (`SUDDEN_HIT` | `SUBTLE_BED` | `MUTE_DROP` | `ELEVATE_SWELL`) & `voice_tone` (`HOOK_PUNCH` | `EMPATHETIC_MISTAKE` | `SLOW_TEACH` | `BREAKTHROUGH_LIFT` | `WARM_CLOSE`).\n"
+            "9. `secondary_subject` (optional clean fine-graphite line drawing: `type` in `none` | `ghosted_pose_comparison` | `minimal_anatomy_diagram` | `clean_sketch_figure` | `progression_inset`, `description`, `placement`).\n"
             + emotion_rule
             + prop_rule
             + f"**Scene Budget:** Split **{target_total_sec}s** into {budget.get('min_scenes', 4)}-{budget.get('max_scenes', 6)} scenes "
@@ -1845,4 +1999,403 @@ def assemble_stage_prompt(
         "budget": budget,
         "repetition_warning": rep_check if rep_check["is_repetitive"] else None,
         "cooldown_warnings": cooldown_info["warnings"],
+    }
+
+
+def normalize_researched_pattern_rules(bible: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return structured adopted research rules preserving ACTIVE/MUTED status & legacy strings."""
+    b = dict(bible or {})
+    raw_rules = b.get("researched_pattern_rules")
+    out: list[dict[str, Any]] = []
+    seen_text: set[str] = set()
+    if isinstance(raw_rules, list):
+        for idx, item in enumerate(raw_rules, start=1):
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if not txt:
+                continue
+            low = txt.lower()
+            if low in seen_text:
+                continue
+            seen_text.add(low)
+            st = str(item.get("status") or "ACTIVE").strip().upper()
+            if st not in ("ACTIVE", "MUTED"):
+                st = "ACTIVE"
+            rid = str(item.get("id") or f"rp_{idx}").strip()
+            out.append(
+                {
+                    "id": rid,
+                    "text": txt,
+                    "status": st,
+                    "tag": str(item.get("tag") or "adapt_recommended").strip(),
+                    "source_report_id": item.get("source_report_id"),
+                    "source_teardown_id": item.get("source_teardown_id"),
+                    "memory_event_id": item.get("memory_event_id"),
+                    "created_at": str(item.get("created_at") or "").strip(),
+                }
+            )
+    # Include legacy plain-string entries not yet tracked in researched_pattern_rules
+    for idx, raw_s in enumerate(b.get("researched_patterns") or [], start=1):
+        txt = str(raw_s).strip()
+        if not txt or txt.lower() in seen_text:
+            continue
+        seen_text.add(txt.lower())
+        out.append(
+            {
+                "id": f"legacy_{idx}",
+                "text": txt,
+                "status": "ACTIVE",
+                "tag": "manual",
+                "source_report_id": None,
+                "source_teardown_id": None,
+                "memory_event_id": None,
+                "created_at": "",
+            }
+        )
+    return out
+
+
+def get_active_researched_patterns(bible: dict[str, Any] | None) -> list[str]:
+    """Return ONLY ACTIVE adopted researched pattern rules (MUTED rules are strictly excluded)."""
+    rules = normalize_researched_pattern_rules(bible)
+    return [r["text"] for r in rules if r.get("status") == "ACTIVE"]
+
+
+def sync_researched_patterns_bible(bible: dict[str, Any], rules: list[dict[str, Any]]) -> dict[str, Any]:
+    """Persist structured researched_pattern_rules and keep legacy researched_patterns synced to ACTIVE only."""
+    updated = dict(bible or {})
+    updated["researched_pattern_rules"] = rules
+    updated["researched_patterns"] = [r["text"] for r in rules if r.get("status") == "ACTIVE"]
+    return updated
+
+
+VALID_CAMERA_START_END_ANGLES: tuple[str, ...] = (
+    "front_center",
+    "front_left_45",
+    "front_right_45",
+    "side_profile_left",
+    "side_profile_right",
+    "back_left_45",
+    "back_right_45",
+    "back_view",
+    "low_angle_up",
+    "high_angle_down",
+    "overhead_top_down",
+    "ground_floor_level",
+    "tight_joint_closeup",
+    "split_comparison",
+)
+
+VALID_CAMERA_MOVEMENTS: tuple[str, ...] = (
+    "locked_static",
+    "slow_push_in",
+    "smooth_pull_back",
+    "smooth_orbit_left_45",
+    "smooth_orbit_right_45",
+    "smooth_orbit_left_90",
+    "smooth_orbit_right_90",
+    "smooth_arc_top_to_down_45",
+    "smooth_arc_top_to_down_90",
+    "smooth_arc_bottom_to_top_45",
+    "smooth_arc_bottom_to_top_90",
+    "smooth_diagonal_orbit_up_right",
+    "smooth_diagonal_orbit_up_left",
+    "smooth_diagonal_orbit_down_right",
+    "smooth_diagonal_orbit_down_left",
+    "gentle_vertical_pan",
+    "crane_up",
+    "crane_down",
+    "subtle_horizontal_track",
+)
+
+VALID_CAMERA_SPEEDS: tuple[str, ...] = (
+    "very_slow_steady",
+    "smooth_cinematic",
+)
+
+ORBITAL_CAMERA_MOVEMENTS: set[str] = {
+    "smooth_orbit_left_45",
+    "smooth_orbit_right_45",
+    "smooth_orbit_left_90",
+    "smooth_orbit_right_90",
+    "smooth_arc_top_to_down_45",
+    "smooth_arc_top_to_down_90",
+    "smooth_arc_bottom_to_top_45",
+    "smooth_arc_bottom_to_top_90",
+    "smooth_diagonal_orbit_up_right",
+    "smooth_diagonal_orbit_up_left",
+    "smooth_diagonal_orbit_down_right",
+    "smooth_diagonal_orbit_down_left",
+}
+
+VALID_SECONDARY_SUBJECT_TYPES: tuple[str, ...] = (
+    "none",
+    "ghosted_pose_comparison",
+    "minimal_anatomy_diagram",
+    "clean_sketch_figure",
+    "progression_inset",
+)
+
+SECONDARY_SUBJECT_ANTI_UGLY_GUARDRAIL = (
+    "Secondary visual element MUST be rendered strictly as a clean, tasteful, minimalist fine-graphite "
+    "architectural/anatomical line drawing with crisp accurate proportions and subtle soft shading; "
+    "faceless or lightly suggested minimal contour lines ONLY—NEVER draw an ugly, distorted, creepy, or "
+    "deformed second face or warped extra limbs; keep cleanly separated from the main character with "
+    "generous blank sketchbook paper breathing room."
+)
+
+
+def map_angle_to_layout_slot(angle: str) -> str:
+    """Map cinematic camera angle enum to the closest approved Character Base Layout slot."""
+    a = (angle or "").strip().lower()
+    if a in ("front_center", "front_left_45", "front_right_45", "front_symmetrical"):
+        return "front_standing"
+    if a in ("back_left_45", "back_right_45", "back_view", "three_quarter_back"):
+        return "three_quarter_back"
+    if a in ("overhead_top_down", "overhead_stance", "high_angle_down"):
+        return "overhead_stance"
+    if a in ("floor_level_wide", "floor_prone_supine", "ground_floor_level", "low_angle_up"):
+        return "floor_prone_supine"
+    return "side_profile"
+
+
+def build_orbital_camera_instruction(
+    *,
+    start_angle: str,
+    movement: str,
+    end_angle: str,
+    speed: str = "very_slow_steady",
+) -> str:
+    """Compile cinematic stabilized gimbal direction for Google Flow / ChatGPT Images."""
+    sa = (start_angle or "side_profile_right").replace("_", " ")
+    mv = (movement or "locked_static").replace("_", " ")
+    ea = (end_angle or start_angle or "side_profile_right").replace("_", " ")
+    spd = (speed or "very_slow_steady").replace("_", " ")
+    if movement in ORBITAL_CAMERA_MOVEMENTS or sa != ea:
+        return (
+            f"Cinematic stabilized gimbal camera starts at {sa} and executes a {spd} {mv} around the stationary "
+            f"exercising subject, settling cleanly at {ea}. Subject stays firmly anchored in position while ONLY "
+            "the camera orbits smoothly around him; zero shaky handheld motion, zero whip pans, zero limb morphing, "
+            "constant distance and horizon level."
+        )
+    return (
+        f"Cinematic stabilized gimbal camera at {sa} executing a {spd} {mv}; steady horizon level, crisp biomechanics "
+        "alignment visibility, zero shaky handheld motion, zero whip pans, zero angles that obscure exercise alignment."
+    )
+
+
+def build_gemini_discovery_prompt(
+    db: Session,
+    channel_id: int,
+    *,
+    focus_hint: str = "",
+) -> dict[str, Any]:
+    """Stage 1 — Deep Competitor Viral Research Prompt Builder (default engine: Gemini)."""
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    if not channel:
+        raise ValueError(f"Channel #{channel_id} not found.")
+    brain = get_or_seed_channel_brain(db, channel_id)
+    bible = dict(brain.bible or {})
+    exclusion_block = format_already_covered_exclusion_block(db, channel_id)
+    is_calkith = "calkith" in (channel.name or "").lower()
+    clean_hint = focus_hint.strip()
+    is_full_custom = bool(
+        clean_hint
+        and (
+            len(clean_hint) > 280
+            or any(
+                tok in clean_hint.lower()
+                for tok in ("role:", "strict valid json", "output mode:", "required json", "return only valid json")
+            )
+        )
+    )
+    if is_full_custom:
+        custom_prompt = clean_hint
+        if exclusion_block and "already covered" not in custom_prompt.lower():
+            custom_prompt = f"{custom_prompt}\n\n{exclusion_block}"
+        return {
+            "channel_id": channel_id,
+            "target_service": "gemini",
+            "niche_focus": clean_hint[:200],
+            "is_custom_prompt": True,
+            "prompt": custom_prompt,
+        }
+
+    niche_focus = (
+        clean_hint
+        or (
+            "no-equipment calisthenics, flexibility, and mobility home workouts"
+            if is_calkith
+            else (channel.niche or "general educational Shorts")
+        )
+    )
+
+    prompt = f"""You are a **Viral YouTube Shorts Competitor Researcher** for **{channel.name}** ({niche_focus}).
+
+### Research Rules (STRICT)
+- Analyze REAL high-retention / viral outlier YouTube Shorts in **{niche_focus}**.
+- Mark ANY unverified view count, URL, or publish date explicitly as `"unverified"`. NEVER invent stats!
+- Output STRICT JSON ONLY (no prose outside the JSON block).
+- Camera analysis MUST use our **Cinematic Orbital Camera format**: `camera_start_angle -> camera_movement -> camera_end_angle` (max 90° orbit per clip; e.g., `front_right_45 -> smooth_orbit_right_45 -> side_profile_right`).
+{chr(10) + exclusion_block + chr(10) if exclusion_block else ''}
+### Channel Context
+- **Audience:** {bible.get('audience', '')}
+- **Promise:** {bible.get('promise', '')}
+- **Tone:** {bible.get('tone', '')}
+
+### Required Strict JSON Output Schema
+```json
+{{
+  "research_stage": "gemini_discovery",
+  "niche_focus": "{niche_focus}",
+  "outliers": [
+    {{
+      "title": "...",
+      "title_structure": "e.g., Mistake question + fast fix promise in first 45 chars",
+      "channel_name": "unverified",
+      "url": "unverified",
+      "views": "unverified",
+      "publish_window": "unverified",
+      "topic_exercise": "Exact movement / mobility drill",
+      "hook_0_2s": {{
+        "visual_on_mute": "Exact frame-1 visual hook that works with sound OFF",
+        "spoken": "Exact opening spoken line (0-2s)",
+        "on_screen_text": "Exact short text overlay (0-2s)"
+      }},
+      "content_delivery": "Pacing, beat structure, cue count",
+      "narration_style": "Tone, cadence, pause points",
+      "camera_angles": ["front_right_45", "side_profile_right", "tight_joint_closeup"],
+      "camera_movements": ["smooth_orbit_right_45", "slow_push_in", "locked_static"],
+      "camera_plan_orbital": [
+        {{"scene": 1, "camera_start_angle": "front_right_45", "camera_movement": "smooth_orbit_right_45", "camera_end_angle": "side_profile_right"}}
+      ],
+      "elevated_music_arc": "Where music hits sharp, ducks subtle, drops silent, and swells/elevates for retention",
+      "description_pattern": "Hook + bulleted cues + safety note pattern",
+      "meta_information": {{
+        "seo_keywords": ["..."],
+        "hashtags": ["#calisthenics", "#formcheck"],
+        "cta_or_pinned_comment": "Save / loop / comment trigger"
+      }},
+      "video_length_sec": 32,
+      "avg_cut_sec": 2.4,
+      "other_retention_triggers": ["loop ending", "X vs checkmark contrast", "tempo pill"]
+    }}
+  ],
+  "adaptable_takeaways": [
+    {{"id": "tk_1", "text": "...", "tag": "adapt_recommended", "rationale": "..."}}
+  ],
+  "candidate_topics": [
+    {{
+      "title": "...",
+      "topic_exercise": "...",
+      "hook_visual": "...",
+      "hook_spoken": "...",
+      "hook_text": "...",
+      "orbital_camera_plan": "S1: front_right_45 -> smooth_orbit_right_45 -> side_profile_right; ...",
+      "elevated_music_arc": "...",
+      "emotion_arc": "frustration -> surprised -> little_happy",
+      "description_template": "...",
+      "seo_keywords": ["..."],
+      "hashtags": ["#..."],
+      "why_new": "Not covered in channel exclusion list"
+    }}
+  ]
+}}
+```
+"""
+    return {
+        "channel_id": channel_id,
+        "target_service": "gemini",
+        "niche_focus": niche_focus,
+        "prompt": prompt,
+    }
+
+
+def build_chatgpt_validation_prompt(
+    db: Session,
+    channel_id: int,
+    gemini_raw_json: str,
+) -> dict[str, Any]:
+    """Stage 2 — Independent ChatGPT Validation Prompt embedding Gemini JSON + Channel Brain constraints."""
+    channel = db.query(Channel).filter_by(id=channel_id).first()
+    if not channel:
+        raise ValueError(f"Channel #{channel_id} not found.")
+    brain = get_or_seed_channel_brain(db, channel_id)
+    budget = {**DEFAULT_PRODUCTION_BUDGET, **(brain.production_budget or {})}
+    is_calkith = "calkith" in (channel.name or "").lower()
+    emotion_keys = [c["emotion_key"] for c in normalize_emotions_list(brain.emotions_json, is_calkith=is_calkith)]
+    active_props = [p["prop_key"] for p in normalize_props_library(brain.props_library_json, is_calkith=is_calkith) if p.get("is_active", True)]
+    exclusion_block = format_already_covered_exclusion_block(db, channel_id)
+
+    prompt = f"""You are an **Independent Brand & Feasibility Validator** for **{channel.name}**.
+Audit and validate the Gemini Discovery research JSON below against our Channel Brain constraints.
+Score every pattern & candidate topic, REJECT unrenderable 3D/CGI gimmicks or brand-breaking trends, and refine winning topics into production-ready specs using our **Cinematic Orbital Camera System** (`camera_start_angle -> camera_movement -> camera_end_angle`, max 90° orbit per clip).
+
+### Hard Channel Brain Constraints
+- **Visual Style:** Monochrome charcoal-on-warm-paper sketchbook aesthetic (zero color accents, clean proportions, NO ugly extra faces).
+- **Length & Credit Budget:** 30–35 seconds total target | 4–6 scenes | <= {budget.get('max_flow_credits', 48)} Google Flow credits max.
+- **Equipment:** Zero-equipment by default; approved optional props only: {', '.join(active_props) or 'none'}.
+- **Available 10 Emotions:** {', '.join(emotion_keys) or 'neutral'} (facial cues ONLY on active/floor exercises).
+- **Orbital Camera Angles:** {', '.join(VALID_CAMERA_START_END_ANGLES)}
+- **Orbital Camera Movements (max 90°):** {', '.join(VALID_CAMERA_MOVEMENTS)}
+{chr(10) + exclusion_block + chr(10) if exclusion_block else ''}
+### Gemini Stage 1 Research JSON to Validate
+```json
+{(gemini_raw_json or '').strip()}
+```
+
+### Required Strict JSON Output Schema
+Return ONLY valid JSON:
+```json
+{{
+  "research_stage": "chatgpt_validated",
+  "validated_patterns": [
+    {{
+      "id": "vp_1",
+      "text": "Concrete actionable rule",
+      "retention_score": 9,
+      "flow_render_feasibility": "high",
+      "verdict": "APPROVE",
+      "reason": "Why this works cleanly in Flow + matches brand"
+    }}
+  ],
+  "validated_topics": [
+    {{
+      "title": "Refined searchable title (mistake/fix in first 45 chars)",
+      "topic_exercise": "Exact drill",
+      "retention_score": 9,
+      "flow_render_feasibility": "high",
+      "verdict": "APPROVE",
+      "filtered_out_reason": "",
+      "hook_visual": "Refined frame-1 mute-readable hook",
+      "hook_spoken": "Refined 0-2s spoken hook",
+      "hook_text": "Short 2-4 word overlay",
+      "narration_cadence": "e.g., HOOK_PUNCH -> SLOW_TEACH -> BREAKTHROUGH_LIFT -> WARM_CLOSE",
+      "camera_plan": [
+        {{
+          "scene_number": 1,
+          "camera_start_angle": "front_right_45",
+          "camera_movement": "smooth_orbit_right_45",
+          "camera_end_angle": "side_profile_right",
+          "camera_speed": "very_slow_steady"
+        }}
+      ],
+      "elevated_music_arc": "SUDDEN_HIT hook -> SUBTLE_BED cues -> MUTE_DROP reset -> ELEVATE_SWELL payoff",
+      "subject_emotions": ["frustration", "surprised", "little_happy"],
+      "props_in_scene": [],
+      "description_template": "2-sentence hook + bulleted cues + brief safety note",
+      "seo_keywords": ["..."],
+      "hashtags": ["#calisthenics", "#formcheck", "#homeworkout"],
+      "pinned_comment_question": "..."
+    }}
+  ]
+}}
+```
+Allowed values: `flow_render_feasibility` = `high` | `medium` | `low`; `verdict` = `APPROVE` | `MODIFY` | `REJECT`.
+"""
+    return {
+        "channel_id": channel_id,
+        "target_service": "chatgpt",
+        "prompt": prompt,
     }

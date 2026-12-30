@@ -91,27 +91,54 @@ def verify_video_clip(clip_path: Path) -> dict[str, Any]:
     }
 
 
+def _is_flow_project_url(url: str | None) -> bool:
+    u = (url or "").lower()
+    return ("flow.google.com" in u or "labs.google" in u) and "/project/" in u
+
+
 def submit_scene_prompt(
     *,
     prompt_text: str,
     reference_files: list[str] | None = None,
     reference_image_paths: list[str] | None = None,
     account_key: str | None = None,
+    flow_project_url: str | None = None,
+    reuse_open_project: bool = True,
 ) -> AdapterResult:
-    """Open Google Flow, check session & limits, attach refs if supported, and fill prompt.
+    """Open Google Flow (specific project URL if provided), attach deduplicated refs FIRST, then fill prompt.
 
-    Pauses cleanly for human review/generation click if selectors differ or before
-    consuming credits unexpectedly — zero bypassing of limits or security checks.
+    Pauses cleanly for human review/generation click before consuming credits.
+    Never silently swallows upload errors — reports exact attached/missing/error counts.
     """
     spec = SERVICES["google_flow"]
     cfg = _load_selectors()
     account = browser_runtime.resolve_account(account_key=account_key, service_key="google_flow")
+    target_project_url = (flow_project_url or "").strip() or None
 
     def _run_flow() -> AdapterResult:
+        from app.adapters.web_chat_runner import attach_reference_images_with_report
+
         browser_runtime._ensure_browser_thread(account)  # noqa: SLF001
-        page = browser_runtime._find_or_open_page(cfg.get("url", spec.url), "google_flow")  # noqa: SLF001
+        open_url = target_project_url or cfg.get("url", spec.url)
+        page = browser_runtime._find_or_open_page(open_url, "google_flow")  # noqa: SLF001
         page.bring_to_front()
-        time.sleep(2.0)
+
+        # Navigate directly to the requested specific Flow project if tab isn't already there
+        current_url = (page.url or "").strip()
+        if target_project_url and target_project_url.rstrip("/") != current_url.rstrip("/"):
+            try:
+                page.goto(target_project_url, wait_until="domcontentloaded", timeout=35000)
+                time.sleep(2.5)
+            except Exception:  # noqa: BLE001
+                pass
+        elif not reuse_open_project and _is_flow_project_url(current_url):
+            try:
+                page.goto(cfg.get("url", spec.url), wait_until="domcontentloaded", timeout=30000)
+                time.sleep(2.0)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            time.sleep(2.0)
 
         verdict = inspect_page_state(page, spec)
         if verdict["status"] != "AUTHENTICATED":
@@ -125,7 +152,7 @@ def submit_scene_prompt(
                 data={"account_key": account.account_key, "manual_prompt": prompt_text},
             )
 
-        inp = _find_visible(page, cfg.get("input_selectors", []), timeout_ms=2500)
+        inp = _find_visible(page, cfg.get("input_selectors", []), timeout_ms=3500)
         if inp is None:
             new_btn = _find_visible(page, cfg.get("new_project_selectors", []), timeout_ms=1500)
             if new_btn is not None:
@@ -135,7 +162,8 @@ def submit_scene_prompt(
                     pause_reason="PROJECT_SELECTION_REQUIRED",
                     message=(
                         "Google Flow is signed in and ready! Click 'New project' (or open your project) in Chromium, "
-                        "then paste the prepared prompt & references and download the clip back into Kivn Studio."
+                        "copy its URL into 'Linked Flow Project URL' so Scene 2+ reopens the same project automatically, "
+                        "then click Prepare in Flow again."
                     ),
                     external_url=page.url,
                     screenshot_path=shot,
@@ -154,7 +182,20 @@ def submit_scene_prompt(
                 data={"account_key": account.account_key, "manual_prompt": prompt_text},
             )
 
-        # Fill prompt box ONLY — leave final credit-spending Generate click visible for human oversight
+        # 1. Attach deduplicated reference images FIRST (max 3) so composer re-renders don't wipe pasted text
+        merged_refs = [p for p in (*(reference_files or []), *(reference_image_paths or [])) if p]
+        attach_report = attach_reference_images_with_report(
+            page,
+            cfg,
+            merged_refs,
+            max_files=3,
+            wait_for_previews=True,
+        )
+        attached = list(attach_report.get("attached") or [])
+        attach_errors = list(attach_report.get("errors") or [])
+
+        # 2. Re-locate prompt box (after upload preview DOM updates) and paste prompt cleanly
+        inp = _find_visible(page, cfg.get("input_selectors", []), timeout_ms=2500) or inp
         try:
             inp.click(timeout=4000)
         except Exception:  # noqa: BLE001
@@ -172,35 +213,36 @@ def submit_scene_prompt(
             inp.fill(prompt_text)
         time.sleep(0.35)
 
-        merged_refs = [p for p in (*(reference_files or []), *(reference_image_paths or [])) if p]
-        attached: list[str] = []
-        if merged_refs:
-            sels = cfg.get("file_input_selectors") or ["input[type='file']"]
-            for sel in sels:
-                try:
-                    file_inp = page.locator(sel).first
-                    if file_inp.count() > 0:
-                        existing_paths = [p for p in merged_refs if Path(p).exists()]
-                        if existing_paths:
-                            file_inp.set_input_files(existing_paths)
-                            attached = existing_paths
-                            break
-                except Exception:  # noqa: BLE001
-                    continue
-
         browser_runtime._record_account_activity(account.account_key)  # noqa: SLF001
         shot = browser_runtime._save_screenshot(page, account.account_key, "google_flow")  # noqa: SLF001
+
+        requested = int(attach_report.get("requested_count") or 0)
+        attach_note = f"Attached {len(attached)}/{requested} reference file(s)"
+        if attach_report.get("method"):
+            attach_note += f" via {attach_report['method']}"
+        if attach_errors:
+            attach_note += f" (WARNING: {'; '.join(attach_errors[:2])} — use Copy Ref Path if needed)"
+        elif attached and not attach_report.get("preview_verified"):
+            attach_note += " (wait for thumbnail preview before clicking Generate)"
+
         return AdapterResult(
             status="PAUSED_FOR_HUMAN",
             pause_reason="READY_TO_GENERATE",
             message=(
                 f"Prepared scene prompt inside Google Flow ({account.display_name}). "
-                f"Attached {len(attached)} reference file(s). Review credits/settings and click Generate in Chromium, "
-                "then upload the downloaded clip to verify with ffprobe."
+                f"{attach_note}. Review credits/settings, verify the reference thumbnail(s), and click Generate in Chromium."
             ),
             external_url=page.url,
             screenshot_path=shot,
-            data={"account_key": account.account_key, "attached_files": attached, "manual_prompt": prompt_text},
+            data={
+                "account_key": account.account_key,
+                "attached_files": attached,
+                "missing_files": attach_report.get("missing") or [],
+                "attach_errors": attach_errors,
+                "attach_method": attach_report.get("method"),
+                "preview_verified": bool(attach_report.get("preview_verified")),
+                "manual_prompt": prompt_text,
+            },
         )
 
-    return browser_runtime._run(_run_flow, timeout=60.0)  # noqa: SLF001
+    return browser_runtime._run(_run_flow, timeout=90.0)  # noqa: SLF001

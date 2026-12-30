@@ -338,6 +338,59 @@ def _extract_last_non_placeholder_json(blob: str) -> str:
     return candidates[-1] if candidates else ""
 
 
+LIMIT_REACHED_HINTS = (
+    "you've reached your limit",
+    "you have reached your limit",
+    "usage limit",
+    "rate limit",
+    "limit reached",
+    "too many requests",
+    "quota exceeded",
+    "try again after",
+    "limit resets",
+    "out of messages",
+)
+
+
+def compute_adaptive_timeouts(
+    reference_image_paths: list[str] | None,
+    prompt_text: str = "",
+) -> dict[str, int]:
+    """Scale upload settle wait & response timeout dynamically by attachment count + prompt size."""
+    img_count = sum(1 for p in (reference_image_paths or []) if p and Path(p).exists())
+    long_bonus = 30 if len(prompt_text or "") > 4000 else 0
+    upload_wait_sec = min(120, 8 + 12 * img_count) if img_count > 0 else 0
+    response_wait_sec = min(420, 180 + 25 * img_count + long_bonus)
+    return {
+        "image_count": img_count,
+        "upload_wait_sec": upload_wait_sec,
+        "response_wait_sec": response_wait_sec,
+    }
+
+
+def _detect_limit_or_error(text: str) -> str | None:
+    low = (text or "").lower()
+    if any(h in low for h in LIMIT_REACHED_HINTS):
+        return "LIMIT_REACHED"
+    if any(h in low for h in SITE_ERROR_HINTS):
+        return "SITE_ERROR"
+    return None
+
+
+def _capture_pre_fallback_burst(page: Any, account_key: str, service_key: str, count: int = 2) -> list[str]:
+    """Capture rapid confirmation screenshots right before pausing / falling back."""
+    shots: list[str] = []
+    for _ in range(max(1, count)):
+        try:
+            s = browser_runtime._save_screenshot(page, account_key, service_key)  # noqa: SLF001
+            if s:
+                shots.append(s)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.35)
+    return shots
+
+
 def _latest_response_text(page: Any, selectors: list[str], *, switch_to_code_tab: bool = False) -> str:
     if switch_to_code_tab:
         # Check main page and all child frames (Gemini's JSON Tree|Code viewer may live in a frame or CodeMirror)
@@ -357,6 +410,7 @@ def _latest_response_text(page: Any, selectors: list[str], *, switch_to_code_tab
         if best and not _looks_like_placeholder_template(best):
             return best
 
+    first_valid_text = ""
     for sel in selectors:
         try:
             locs = page.locator(sel)
@@ -364,10 +418,20 @@ def _latest_response_text(page: Any, selectors: list[str], *, switch_to_code_tab
             for idx in range(count - 1, -1, -1):
                 raw = (locs.nth(idx).inner_text(timeout=3000) or "").strip()
                 text = _clean_extracted_text(raw)
-                if len(text) > 15 and not _looks_like_placeholder_template(text):
-                    return text
+                if len(text) <= 15 or _looks_like_placeholder_template(text):
+                    continue
+                if not first_valid_text:
+                    first_valid_text = text
+                # Prefer a complete balanced non-placeholder JSON object over prose/preamble
+                if "{" in text and "}" in text:
+                    json_cand = _extract_last_non_placeholder_json(text)
+                    if json_cand:
+                        return json_cand
         except Exception:  # noqa: BLE001
             continue
+
+    if first_valid_text:
+        return first_valid_text
 
     # Selector-agnostic fallback: scan main/body innerText for balanced non-placeholder JSON objects
     for container_sel in ("main", "body"):
@@ -534,24 +598,211 @@ def _type_prompt_safely(page: Any, inp: Any, prompt_text: str) -> bool:
     return bool(snippet and snippet in _read_input_text(inp).lower())
 
 
-def _attach_reference_images(page: Any, cfg: dict[str, Any], reference_image_paths: list[str] | None) -> list[str]:
-    """Attach approved local reference images (e.g. @Calkith_Sketch layouts) via input[type='file']."""
-    if not reference_image_paths:
-        return []
-    existing = [str(Path(p)) for p in reference_image_paths if p and Path(p).exists()]
-    if not existing:
-        return []
-    sels = cfg.get("file_input_selectors") or ["input[type='file']"]
-    for sel in sels:
+def dedupe_existing_paths(paths: list[str] | None, *, max_files: int = 5) -> tuple[list[str], list[str]]:
+    """Return (unique_existing_paths, missing_paths) preserving order without duplicates."""
+    unique: list[str] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    for raw in paths or []:
+        if not raw or not str(raw).strip():
+            continue
+        p = Path(str(raw)).expanduser()
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        if p.exists() and p.is_file():
+            if len(unique) < max_files:
+                unique.append(str(p.resolve()))
+        else:
+            missing.append(str(raw))
+    return unique, missing
+
+
+def _find_best_image_file_input(page: Any, selectors: list[str]) -> Any | None:
+    """Prefer image-accepting / multi-file inputs; skip audio-only or video-only inputs."""
+    for sel in selectors:
         try:
-            loc = page.locator(sel).first
-            if loc.count() > 0:
-                loc.set_input_files(existing)
-                time.sleep(1.0)
-                return existing
+            locs = page.locator(sel)
+            count = min(locs.count(), 8)
+            for idx in range(count):
+                loc = locs.nth(idx)
+                accept = (loc.get_attribute("accept") or "").lower()
+                if accept and "image" not in accept and "*" not in accept:
+                    # Skip dedicated audio/video/text-only inputs when uploading images
+                    if any(t in accept for t in ("audio/", "video/", "text/", "application/pdf")):
+                        continue
+                return loc
         except Exception:  # noqa: BLE001
             continue
-    return []
+    return None
+
+
+def _wait_for_upload_thumbnails(page: Any, *, expected_count: int, max_wait_sec: float) -> bool:
+    """Wait briefly for uploaded reference image previews to render and upload spinners to clear."""
+    if expected_count <= 0:
+        return True
+    spinner_sels = [
+        "mat-progress-bar",
+        "mat-spinner",
+        "[aria-label*='Uploading']",
+        "[data-testid*='upload-progress']",
+        ".animate-spin",
+    ]
+    preview_sels = [
+        "img[src^='blob:']",
+        "img[src^='data:image']",
+        "button[aria-label*='Remove']",
+        "button[aria-label*='remove']",
+        "[data-testid*='attachment']",
+        "[data-testid*='file-preview']",
+    ]
+    deadline = time.time() + max(2.0, min(max_wait_sec, 60.0))
+    saw_preview = False
+    start = time.time()
+    while time.time() < deadline:
+        uploading = _is_generating(page, spinner_sels)
+        if not saw_preview:
+            for ps in preview_sels:
+                try:
+                    if page.locator(ps).count() > 0:
+                        saw_preview = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        if saw_preview and not uploading and (time.time() - start) >= 1.5:
+            return True
+        if not uploading and (time.time() - start) >= 4.0:
+            break
+        time.sleep(0.75)
+    return saw_preview
+
+
+def attach_reference_images_with_report(
+    page: Any,
+    cfg: dict[str, Any],
+    reference_image_paths: list[str] | None,
+    *,
+    max_files: int = 5,
+    wait_for_previews: bool = True,
+) -> dict[str, Any]:
+    """Attach approved local reference images via direct input OR `+`/Upload file-chooser trigger.
+
+    Deduplicates paths, supports both `file_input_selectors` and `upload_selectors`,
+    and reports real errors instead of silently pretending attachments succeeded.
+    """
+    unique_paths, missing_paths = dedupe_existing_paths(reference_image_paths, max_files=max_files)
+    report: dict[str, Any] = {
+        "requested_count": len(unique_paths) + len(missing_paths),
+        "attached": [],
+        "missing": missing_paths,
+        "errors": [],
+        "method": None,
+        "preview_verified": False,
+    }
+    if not unique_paths:
+        if missing_paths:
+            report["errors"].append(f"Reference file(s) not found on disk: {', '.join(missing_paths)}")
+        return report
+
+    sels = list(cfg.get("file_input_selectors") or []) + [
+        s for s in (cfg.get("upload_selectors") or []) if s not in (cfg.get("file_input_selectors") or [])
+    ]
+    if "input[type='file']" not in sels:
+        sels.append("input[type='file']")
+
+    # Strategy A: direct hidden/visible image <input type='file'>
+    file_inp = _find_best_image_file_input(page, sels)
+    if file_inp is not None:
+        try:
+            file_inp.set_input_files(unique_paths)
+            report["attached"] = list(unique_paths)
+            report["method"] = "direct_input"
+        except Exception as exc:  # noqa: BLE001
+            # Single-file input fallback (attach 1st file cleanly rather than crashing/sending 0)
+            if len(unique_paths) > 1:
+                try:
+                    file_inp.set_input_files(unique_paths[0])
+                    report["attached"] = [unique_paths[0]]
+                    report["method"] = "direct_input_single"
+                    report["errors"].append(
+                        f"Upload input accepted only 1 file at a time (attached 1/{len(unique_paths)}): {exc}"
+                    )
+                except Exception as exc2:  # noqa: BLE001
+                    report["errors"].append(f"direct_input failed: {exc2}")
+            else:
+                report["errors"].append(f"direct_input failed: {exc}")
+
+    # Strategy B: click `+` / Attach / Add media trigger (handles lazy file inputs & menus)
+    if not report["attached"]:
+        trigger_sels = list(cfg.get("upload_trigger_selectors") or [])
+        submenu_sels = list(cfg.get("upload_submenu_selectors") or [])
+        for tsel in trigger_sels:
+            try:
+                btn = page.locator(tsel).first
+                if btn.count() == 0 or not btn.is_visible(timeout=700):
+                    continue
+                # First try direct file-chooser on trigger click
+                try:
+                    with page.expect_file_chooser(timeout=2500) as fc_info:
+                        btn.click(timeout=2500)
+                    fc = fc_info.value
+                    fc.set_files(unique_paths if fc.is_multiple() else unique_paths[0])
+                    report["attached"] = list(unique_paths) if fc.is_multiple() else [unique_paths[0]]
+                    report["method"] = f"file_chooser:{tsel}"
+                    break
+                except Exception:  # noqa: BLE001
+                    # Trigger may have opened a menu with a submenu item or injected a new input[type='file']
+                    time.sleep(0.5)
+                    new_inp = _find_best_image_file_input(page, sels)
+                    if new_inp is not None:
+                        try:
+                            new_inp.set_input_files(unique_paths)
+                            report["attached"] = list(unique_paths)
+                            report["method"] = f"post_trigger_input:{tsel}"
+                            break
+                        except Exception as exc_new:  # noqa: BLE001
+                            report["errors"].append(f"post_trigger_input({tsel}) failed: {exc_new}")
+                    for sm_sel in submenu_sels:
+                        try:
+                            sm = page.locator(sm_sel).first
+                            if sm.count() == 0 or not sm.is_visible(timeout=600):
+                                continue
+                            with page.expect_file_chooser(timeout=3000) as fc_info2:
+                                sm.click(timeout=2500)
+                            fc2 = fc_info2.value
+                            fc2.set_files(unique_paths if fc2.is_multiple() else unique_paths[0])
+                            report["attached"] = list(unique_paths) if fc2.is_multiple() else [unique_paths[0]]
+                            report["method"] = f"submenu_file_chooser:{sm_sel}"
+                            break
+                        except Exception as exc_sm:  # noqa: BLE001
+                            report["errors"].append(f"submenu({sm_sel}) failed: {exc_sm}")
+                    if report["attached"]:
+                        break
+                    try:
+                        page.keyboard.press("Escape")
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception as exc_t:  # noqa: BLE001
+                report["errors"].append(f"trigger({tsel}) failed: {exc_t}")
+
+    if report["attached"] and wait_for_previews:
+        wait_budget = min(45.0, 6.0 + 8.0 * len(report["attached"]))
+        report["preview_verified"] = _wait_for_upload_thumbnails(
+            page,
+            expected_count=len(report["attached"]),
+            max_wait_sec=wait_budget,
+        )
+    elif not report["attached"] and not report["errors"]:
+        report["errors"].append("No working image upload input or Attach button found on the page.")
+
+    return report
+
+
+def _attach_reference_images(page: Any, cfg: dict[str, Any], reference_image_paths: list[str] | None) -> list[str]:
+    """Backward-compatible wrapper returning attached file paths."""
+    rep = attach_reference_images_with_report(page, cfg, reference_image_paths)
+    return list(rep.get("attached") or [])
 
 
 def run_web_chat_prompt(
@@ -560,19 +811,22 @@ def run_web_chat_prompt(
     adapter_dir: Path,
     prompt_text: str,
     account_key: str | None = None,
-    max_wait_sec: int = 180,
+    max_wait_sec: int | None = None,
     new_chat: bool = True,
     reference_image_paths: list[str] | None = None,
 ) -> AdapterResult:
     """Submit a prompt to ChatGPT/Gemini/Claude inside the routed persistent Chromium profile.
 
-    Includes patient load/retry, waiting for enabled Send button after attaching images,
-    interruptible Stop support, and streaming-completion detection.
+    Includes adaptive upload/response timeouts scaled by attachment count & prompt size,
+    rapid pre-fallback screenshot burst, live-streaming grace protection, limit detection,
+    interruptible Stop support, and balanced JSON extraction.
     """
     spec = SERVICES[service_key]
     cfg = _load_selectors(adapter_dir)
     base_url = cfg.get("url", spec.url)
     account = browser_runtime.resolve_account(account_key=account_key, service_key=service_key)
+    adaptive = compute_adaptive_timeouts(reference_image_paths, prompt_text)
+    effective_wait_sec = int(max_wait_sec) if max_wait_sec is not None else int(adaptive["response_wait_sec"])
     _reset_stop_for_new_run(service_key, account.account_key)
 
     def _paused(reason: str, msg: str, page: Any | None = None, extra_data: dict[str, Any] | None = None) -> AdapterResult:
@@ -650,12 +904,29 @@ def run_web_chat_prompt(
                 page,
             )
 
-        _set_run_state(phase="attaching", message="Attaching reference images & pasting prompt...")
+        _set_run_state(phase="attaching", message=f"Attaching {adaptive['image_count']} reference image(s) & pasting prompt...")
         attached_files = _attach_reference_images(page, cfg, reference_image_paths)
         if _stop_event.is_set():
             return _paused("STOPPED_BY_USER", "Stopped by user after attaching references.", page)
-        if attached_files and _sleep_interruptible(1.8):
-            return _paused("STOPPED_BY_USER", "Stopped by user while uploading reference images.", page)
+        # Adaptive upload settle wait based on how many images were attached
+        if attached_files:
+            up_wait = max(2.0, float(adaptive["upload_wait_sec"]))
+            _set_run_state(phase="uploading_images", message=f"Waiting up to {int(up_wait)}s for {len(attached_files)} image(s) to finish uploading...")
+            up_start = time.time()
+            up_end = up_start + up_wait
+            while time.time() < up_end:
+                if _stop_event.is_set():
+                    return _paused("STOPPED_BY_USER", "Stopped by user while uploading reference images.", page)
+                send_ready = _find_visible(
+                    page,
+                    [s for s in cfg.get("send_selectors", []) if ":not([disabled])" in s] or cfg.get("send_selectors", []),
+                    timeout_ms=600,
+                )
+                uploading_spinner = _is_generating(page, ["mat-progress-bar", "mat-spinner", "[aria-label*='Uploading']", "[data-testid*='upload']"])
+                if send_ready is not None and not uploading_spinner and (time.time() - up_start) >= 2.0:
+                    break
+                if _sleep_interruptible(1.0):
+                    return _paused("STOPPED_BY_USER", "Stopped by user while uploading reference images.", page)
 
         prev_text = _latest_response_text(page, cfg.get("response_selectors", []))
         typed_ok = _type_prompt_safely(page, inp, prompt_text)
@@ -684,11 +955,15 @@ def run_web_chat_prompt(
 
         browser_runtime._record_account_activity(account.account_key)  # noqa: SLF001
 
-        deadline = time.time() + max_wait_sec
-        grace_used = False
+        deadline = time.time() + effective_wait_sec
+        grace_count = 0
+        max_graces = 2
         latest = ""
         stable_hits = 0
-        _set_run_state(phase="waiting_output", message=f"Waiting for {spec.display_name} response...")
+        _set_run_state(
+            phase="waiting_output",
+            message=f"Waiting for {spec.display_name} response (adaptive timeout: {effective_wait_sec}s)...",
+        )
         if _sleep_interruptible(2.5):
             return _paused("STOPPED_BY_USER", "Stopped by user while waiting for output. Click Extract Open Tab if it finished.", page)
 
@@ -698,31 +973,65 @@ def run_web_chat_prompt(
                     "STOPPED_BY_USER",
                     f"Stopped by user while waiting for {spec.display_name}. You can Rerun, Extract Open Tab, or paste manually.",
                     page,
-                    {"response_text": latest} if latest else None,
+                    {"response_text": latest, "started_streaming": bool(latest and latest != prev_text)} if latest else None,
                 )
             now = time.time()
             generating = _is_generating(page, cfg.get("generating_selectors", []))
             if now >= deadline:
-                if generating and not grace_used:
-                    grace_used = True
-                    deadline = now + 35.0
-                    _set_run_state(phase="waiting_output", message=f"{spec.display_name} is still generating — waiting slightly longer...")
+                if (generating or (latest and latest != prev_text)) and grace_count < max_graces:
+                    grace_count += 1
+                    deadline = now + 60.0
+                    _set_run_state(
+                        phase="waiting_output",
+                        message=f"{spec.display_name} already started answering — extending wait (+60s, grace {grace_count}/{max_graces})...",
+                    )
                 else:
                     break
 
             current = _latest_response_text(page, cfg.get("response_selectors", []))
+            if (not current or current == prev_text) and not generating and not latest:
+                # Check toast/modal alerts for quota/limit errors that render outside assistant bubbles
+                for alert_sel in ("[role='alert']", "[role='dialog']"):
+                    try:
+                        aloc = page.locator(alert_sel)
+                        acount = min(aloc.count(), 3)
+                        for aidx in range(acount):
+                            atxt = (aloc.nth(aidx).inner_text(timeout=400) or "").strip()
+                            aerr = _detect_limit_or_error(atxt)
+                            if aerr:
+                                burst = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
+                                return _paused(
+                                    aerr,
+                                    f"{spec.display_name} reported {aerr}: '{atxt[:160]}'. Switching to fallback if enabled.",
+                                    page,
+                                    {
+                                        "response_text": atxt,
+                                        "pre_fallback_screenshots": burst,
+                                        "started_streaming": False,
+                                        "adaptive_timeouts": adaptive,
+                                    },
+                                )
+                    except Exception:  # noqa: BLE001
+                        continue
             if current and current != prev_text:
-                lower_cur = current.lower()
-                if any(hint in lower_cur for hint in SITE_ERROR_HINTS) and not generating:
+                err_kind = _detect_limit_or_error(current)
+                if err_kind and not generating:
+                    burst = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
                     return _paused(
-                        "SITE_ERROR",
-                        f"{spec.display_name} returned an error message: '{current[:160]}'. Retry in browser or switch service.",
+                        err_kind,
+                        f"{spec.display_name} reported {err_kind}: '{current[:160]}'. Switching to fallback if enabled.",
                         page,
-                        {"response_text": current},
+                        {
+                            "response_text": current,
+                            "pre_fallback_screenshots": burst,
+                            "started_streaming": False,
+                        },
                     )
                 stripped = current.strip()
-                looks_incomplete_json = stripped.startswith("{") and not stripped.endswith("}")
-                needed_stable = 4 if looks_incomplete_json else 2
+                has_json_open = "{" in stripped
+                unbalanced_json = has_json_open and (stripped.count("{") > stripped.count("}"))
+                looks_incomplete_json = unbalanced_json or (stripped.startswith("{") and not stripped.endswith("}"))
+                needed_stable = 10 if looks_incomplete_json else 2
                 if current == latest and not generating:
                     stable_hits += 1
                     if stable_hits >= needed_stable:
@@ -736,7 +1045,7 @@ def run_web_chat_prompt(
                     "STOPPED_BY_USER",
                     f"Stopped by user while waiting for {spec.display_name}. Click Extract Open Tab if it finished.",
                     page,
-                    {"response_text": latest} if latest else None,
+                    {"response_text": latest, "started_streaming": bool(latest and latest != prev_text)} if latest else None,
                 )
 
         # Final extraction pass: click Gemini's Code tab if a Tree|Code widget rendered
@@ -745,29 +1054,48 @@ def run_web_chat_prompt(
             if code_text and ("{" in code_text or len(code_text) >= len(latest)):
                 latest = code_text
 
-        shot = browser_runtime._save_screenshot(page, account.account_key, service_key)  # noqa: SLF001
-        if not latest or latest == prev_text:
+        still_generating = _is_generating(page, cfg.get("generating_selectors", []))
+        stripped_latest = (latest or "").strip()
+        has_unbalanced_json = "{" in stripped_latest and stripped_latest.count("{") > stripped_latest.count("}")
+        if not latest or latest == prev_text or (still_generating and has_unbalanced_json):
+            burst_shots = _capture_pre_fallback_burst(page, account.account_key, service_key, count=2)
+            shot = burst_shots[-1] if burst_shots else browser_runtime._save_screenshot(page, account.account_key, service_key)  # noqa: SLF001
+            has_started = bool(still_generating or (latest and latest != prev_text))
             return AdapterResult(
                 status="PAUSED_FOR_HUMAN",
                 pause_reason="EXTRACTION_TIMEOUT",
                 message=(
-                    f"{spec.display_name} took too long or the output couldn't be read automatically. "
-                    "Stop/rerun the browser tab, click Extract Open Tab (0 Tokens), or paste manually."
+                    f"{spec.display_name} took too long or the output couldn't be read automatically"
+                    + (" (already started answering — NOT auto-switching away!)." if has_started else ".")
+                    + " Stop/rerun the browser tab, click Extract Open Tab (0 Tokens), or paste manually."
                 ),
                 external_url=page.url,
                 screenshot_path=shot,
-                data={"account_key": account.account_key, "manual_prompt": prompt_text},
+                data={
+                    "account_key": account.account_key,
+                    "manual_prompt": prompt_text,
+                    "response_text": latest if (latest and latest != prev_text) else "",
+                    "started_streaming": has_started,
+                    "pre_fallback_screenshots": burst_shots,
+                    "adaptive_timeouts": adaptive,
+                },
             )
 
+        shot = browser_runtime._save_screenshot(page, account.account_key, service_key)  # noqa: SLF001
         return AdapterResult(
             status="SUCCEEDED",
             message=f"Extracted response from {spec.display_name} ({account.display_name}).",
             external_url=page.url,
             screenshot_path=shot,
-            data={"account_key": account.account_key, "response_text": latest, "attached_files": attached_files},
+            data={
+                "account_key": account.account_key,
+                "response_text": latest,
+                "attached_files": attached_files,
+                "adaptive_timeouts": adaptive,
+            },
         )
 
     try:
-        return browser_runtime._run(_execute, timeout=max_wait_sec + 115.0)  # noqa: SLF001
+        return browser_runtime._run(_execute, timeout=effective_wait_sec + adaptive["upload_wait_sec"] + 165.0)  # noqa: SLF001
     finally:
         _set_run_state(running=False, phase="idle", message="", stop_requested=False)

@@ -58,8 +58,10 @@ class RenderRequest:
     normalize_audio: bool = True
     use_sidechain_ducking: bool = True
     music_fade_in_sec: float = 0.25
-    music_fade_out_sec: float = 1.5
+    music_fade_out_sec: float = 1.2
     music_envelope_segments: list[dict[str, Any]] = field(default_factory=list)
+    elevation_stinger_path: Path | None = None
+    elevation_stinger_start_sec: float = 0.0
     style_grade: str = "natural"
     preset_name: str = "youtube_shorts_1080x1920"
     extra: dict[str, Any] = field(default_factory=dict)

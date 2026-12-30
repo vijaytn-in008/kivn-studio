@@ -116,6 +116,9 @@ def prepare_image_engine_in_browser(
     cfg = _load_service_selectors(service_key)
     # Never auto-click Send/Generate on Google Flow (keeps credits manual per policy)
     allow_auto_send = bool(auto_send and engine_key != "google_flow_image")
+    from app.brain_service import sanitize_ai_visual_prompt
+
+    prompt_text = sanitize_ai_visual_prompt(prompt_text, append_negatives=True)
     # Enforce account site allowlist BEFORE opening Chromium
     account = browser_runtime.resolve_account(account_key=account_key, service_key=service_key)
 
@@ -139,7 +142,7 @@ def prepare_image_engine_in_browser(
         return None
 
     def _execute() -> AdapterResult:
-        from app.adapters.web_chat_runner import _attach_reference_images, _wait_and_click_send
+        from app.adapters.web_chat_runner import _wait_and_click_send, attach_reference_images_with_report
 
         browser_runtime._ensure_browser_thread(account)  # noqa: SLF001
         page = browser_runtime._find_or_open_page(eng["url"], service_key)  # noqa: SLF001
@@ -211,12 +214,19 @@ def prepare_image_engine_in_browser(
                 },
             )
 
-        # 2. Attach approved reference image(s) (e.g. front_standing) via real web_chat_runner helper
-        attached_files: list[str] = []
+        # 2. Attach approved reference image(s) (deduplicated, direct input OR '+' trigger menu) & report errors loudly
+        attach_report: dict[str, Any] = {"requested_count": 0, "attached": [], "missing": [], "errors": [], "method": None, "preview_verified": False}
         if reference_image_paths:
-            attached_files = _attach_reference_images(page, cfg, reference_image_paths)
-            if attached_files:
-                time.sleep(1.8)
+            attach_report = attach_reference_images_with_report(
+                page,
+                cfg,
+                reference_image_paths,
+                max_files=(3 if engine_key == "google_flow_image" else 5),
+                wait_for_previews=True,
+            )
+        attached_files: list[str] = list(attach_report.get("attached") or [])
+        attach_errors: list[str] = list(attach_report.get("errors") or [])
+        requested_refs = int(attach_report.get("requested_count") or 0)
 
         # 3. Re-locate composer (upload preview can re-render DOM) & inject prompt cleanly
         prompt_pasted = False
@@ -263,14 +273,22 @@ def prepare_image_engine_in_browser(
 
         browser_runtime._record_account_activity(account.account_key)  # noqa: SLF001
 
+        ref_note = (
+            f"attached {len(attached_files)}/{requested_refs} ref image(s)"
+            + (f" via {attach_report['method']}" if attach_report.get("method") else "")
+            if requested_refs
+            else "no ref images requested"
+        )
+        err_suffix = f" [Upload warning: {'; '.join(attach_errors[:2])}]" if attach_errors else ""
+
         if sent_ok:
             return AdapterResult(
                 status="SUCCEEDED",
                 pause_reason="SENT_AWAITING_IMAGE",
                 message=(
                     f"Opened {eng['display_name']} ({account.display_name}), verified page, "
-                    f"attached {len(attached_files)} ref image(s), injected prompt & clicked Send! "
-                    "Once ChatGPT finishes generating, download/upload the image back onto the card."
+                    f"{ref_note}, injected prompt & clicked Send!{err_suffix} "
+                    "Once finished generating, download/upload the image back onto the card."
                 ),
                 external_url=page.url,
                 screenshot_path=final_shot,
@@ -281,6 +299,10 @@ def prepare_image_engine_in_browser(
                     "prompt_pasted": True,
                     "sent": True,
                     "attached_files": attached_files,
+                    "missing_files": attach_report.get("missing") or [],
+                    "attach_errors": attach_errors,
+                    "attach_method": attach_report.get("method"),
+                    "preview_verified": bool(attach_report.get("preview_verified")),
                     "screenshots": screenshots,
                 },
             )
@@ -288,9 +310,9 @@ def prepare_image_engine_in_browser(
         if stopped_by_user:
             msg = f"Stopped by user after preparing {eng['display_name']} ({account.display_name})."
         elif prompt_pasted and allow_auto_send:
-            msg = f"Opened {eng['display_name']} ({account.display_name}), attached {len(attached_files)} ref(s) & pasted prompt — Send button stayed disabled, click Send manually in Chromium."
+            msg = f"Opened {eng['display_name']} ({account.display_name}), {ref_note} & pasted prompt{err_suffix} — Send button stayed disabled, click Send manually in Chromium."
         elif prompt_pasted:
-            msg = f"Opened {eng['display_name']} ({account.display_name}), attached {len(attached_files)} ref(s) & pasted prompt — select Images mode (not Video) and click Generate when ready."
+            msg = f"Opened {eng['display_name']} ({account.display_name}), {ref_note} & pasted prompt{err_suffix} — select Images mode (not Video) and click Generate when ready."
         else:
             msg = f"Opened {eng['display_name']} ({account.display_name}) but could not locate prompt box — copy & paste manually in the open tab."
 
@@ -307,6 +329,10 @@ def prepare_image_engine_in_browser(
                 "prompt_pasted": prompt_pasted,
                 "sent": False,
                 "attached_files": attached_files,
+                "missing_files": attach_report.get("missing") or [],
+                "attach_errors": attach_errors,
+                "attach_method": attach_report.get("method"),
+                "preview_verified": bool(attach_report.get("preview_verified")),
                 "screenshots": screenshots,
             },
         )

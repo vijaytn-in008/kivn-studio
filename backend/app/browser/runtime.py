@@ -280,13 +280,18 @@ class BrowserRuntime:
         self._hooked_page_ids.add(pid)
 
         def _on_download(download: Any) -> None:
+            import re as _re
+
+            suggested = getattr(download, "suggested_filename", None) or f"download_{uuid.uuid4().hex[:8]}"
+            safe_name = _re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(suggested).name).strip("_") or f"download_{uuid.uuid4().hex[:8]}"
+            # Keep original extension on staging file (never extensionless pw_<uuid>!)
             tmp_dir = settings.data_dir / "_pw_tmp_downloads"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             try:
                 tmp_dir.chmod(0o700)
             except OSError:
                 pass
-            tmp_file = tmp_dir / f"pw_{uuid.uuid4().hex}"
+            tmp_file = tmp_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
             try:
                 err_msg = None
                 try:
@@ -295,6 +300,7 @@ class BrowserRuntime:
                     err_msg = None
                 if err_msg:
                     logger.warning("Playwright download reported failure: %s", err_msg)
+                    self._log_db("WARNING", "download_capture", f"Browser download failed for '{suggested}': {err_msg}")
                     return
 
                 saved = False
@@ -316,16 +322,24 @@ class BrowserRuntime:
                         logger.warning("download.path fallback failed: %s", path_exc)
 
                 if not saved:
-                    logger.warning("Playwright download produced an empty/missing file.")
+                    logger.warning("Playwright download produced an empty/missing file: %s", suggested)
+                    self._log_db("WARNING", "download_capture", f"Browser download '{suggested}' was empty or unreadable.")
                     tmp_file.unlink(missing_ok=True)
                     return
 
                 from app.inbox_service import handle_playwright_download
 
-                res = handle_playwright_download(tmp_file, suggested_name=getattr(download, "suggested_filename", None))
+                res = handle_playwright_download(tmp_file, suggested_name=suggested)
                 logger.info("Playwright download routed: %s", res)
+                if not res.get("imported") and res.get("reason") not in ("duplicate",):
+                    self._log_db(
+                        "WARNING",
+                        "download_capture",
+                        f"Download '{suggested}' rejected/not imported ({res.get('reason')}). Verify you clicked Flow/ChatGPT's real Download button (not a preview or error page).",
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Playwright download capture failed: %s", exc)
+                self._log_db("WARNING", "download_capture", f"Download capture error for '{suggested}': {exc}")
                 tmp_file.unlink(missing_ok=True)
 
         try:

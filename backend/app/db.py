@@ -67,6 +67,35 @@ def _ensure_phase2_columns(target_engine: Engine) -> None:
         proj_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(projects)").fetchall()}
         if proj_cols and "source_concept_key" not in proj_cols:
             conn.exec_driver_sql("ALTER TABLE projects ADD COLUMN source_concept_key VARCHAR(220)")
+        ct_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(competitor_teardowns)").fetchall()}
+        if ct_cols:
+            for col_name, col_def in (
+                ("research_mode", "VARCHAR(40) DEFAULT 'topic_discovery'"),
+                ("account_style", "VARCHAR(160) DEFAULT ''"),
+                ("video_length_sec", "INTEGER"),
+                ("avg_cut_sec", "FLOAT"),
+                ("hook_0_2s_visual", "TEXT DEFAULT ''"),
+                ("hook_0_2s_spoken", "TEXT DEFAULT ''"),
+                ("coaching_cues_style", "TEXT DEFAULT ''"),
+                ("visual_overlays_used", "TEXT DEFAULT ''"),
+                ("audio_music_arc", "TEXT DEFAULT ''"),
+                ("adaptable_takeaways", "TEXT DEFAULT '[]'"),
+            ):
+                if col_name not in ct_cols:
+                    conn.exec_driver_sql(f"ALTER TABLE competitor_teardowns ADD COLUMN {col_name} {col_def}")
+        vs_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(viral_synthesis_reports)").fetchall()}
+        if vs_cols:
+            for col_name, col_def in (
+                ("research_mode", "VARCHAR(40) DEFAULT 'topic_discovery'"),
+                ("push_status", "VARCHAR(40) DEFAULT 'REVIEW_ONLY'"),
+                ("staged_takeaways", "TEXT DEFAULT '[]'"),
+                ("pushed_rule_ids", "TEXT DEFAULT '[]'"),
+            ):
+                if col_name not in vs_cols:
+                    conn.exec_driver_sql(f"ALTER TABLE viral_synthesis_reports ADD COLUMN {col_name} {col_def}")
+        mt_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(music_library_tracks)").fetchall()}
+        if mt_cols and "track_role" not in mt_cols:
+            conn.exec_driver_sql("ALTER TABLE music_library_tracks ADD COLUMN track_role VARCHAR(40) DEFAULT 'primary_bed'")
 
 
 def init_db(target_engine: Engine | None = None) -> None:

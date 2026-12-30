@@ -133,12 +133,31 @@ def prepare_engine_in_browser(payload: PrepareIn, db: Session = Depends(get_db))
             if a.get("abs_path") and Path(str(a["abs_path"])).exists()
         ][:5]
 
+    stage_key = (payload.stage or "").strip()
+    if not stage_key:
+        stage_key = "thumbnail" if payload.engine_key == "chatgpt_image" else "visual"
+    anchor_warning: str | None = None
+    if stage_key == "thumbnail" and resolved_cid:
+        brain_chk = get_or_seed_channel_brain(db, resolved_cid)
+        vkit_chk = dict(brain_chk.visual_kit or {})
+        tk_chk = dict(vkit_chk.get("thumbnail_kit") or {})
+        slot_map = dict(vkit_chk.get("uploaded_slot_assets") or {})
+        anchor_id = tk_chk.get("style_anchor_asset_id") or slot_map.get("thumbnail_style_anchor")
+        if anchor_id:
+            a_row = db.query(Asset).filter_by(id=int(anchor_id)).first()
+            if a_row and a_row.file_path:
+                abs_a = (settings.data_dir / a_row.file_path).resolve()
+                if abs_a.exists() and str(abs_a) not in ref_paths:
+                    ref_paths.insert(0, str(abs_a))
+        else:
+            anchor_warning = (
+                "No Thumbnail Style Anchor uploaded in Channel Brain → Visual Kit → Thumbnail Style. "
+                "Upload your reference image so ChatGPT matches your locked chalk-on-black look."
+            )
+
     routed_account_key = (payload.account_key or "").strip() or None
     if not routed_account_key and resolved_cid:
         brain = get_or_seed_channel_brain(db, resolved_cid)
-        stage_key = (payload.stage or "").strip()
-        if not stage_key:
-            stage_key = "thumbnail" if payload.engine_key == "chatgpt_image" else "visual"
         stage_route = normalize_ai_routing(brain.ai_routing).get(stage_key, {})
         routed_account_key = str(stage_route.get("primary_account") or "").strip() or None
 
@@ -172,6 +191,7 @@ def prepare_engine_in_browser(payload: PrepareIn, db: Session = Depends(get_db))
         "message": res.message,
         "external_url": res.external_url,
         "screenshot_path": res.screenshot_path,
+        "anchor_warning": anchor_warning,
         "data": res.data,
     }
 

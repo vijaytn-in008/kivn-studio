@@ -214,7 +214,7 @@ def test_emotion_upload_approve_generate_and_flow_injection(env, monkeypatch):
     fr = client.post(f"/api/flow/scenes/{sc1.id}/prepare-in-flow", json={})
     assert fr.status_code == 200, fr.text
     sent_prompt = seen_flow[0]["prompt_text"]
-    assert "Tightly knit brows" in sent_prompt
+    assert "knotted brows" in sent_prompt.lower()
     assert "Strong, unmistakable high-intensity expression" in sent_prompt
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b", sent_prompt.split("Character Expression")[1].split("\n")[0])
     assert any("frustration" in p for p in seen_flow[0]["reference_image_paths"])

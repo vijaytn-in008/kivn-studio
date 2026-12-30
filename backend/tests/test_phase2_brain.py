@@ -207,7 +207,7 @@ def test_deterministic_prompt_assembler_all_8_stages_and_claude_selectors(phase2
             assert "NO spoken dialogue" in body["prompt"]
             assert "48" in body["prompt"]
         if stg == "thumbnail":
-            assert "#050505" in body["prompt"]
+            assert "matte pitch-black scratchboard" in body["prompt"].lower()
             assert "13226461849445275984.png" in body["prompt"]
             assert "#D6453A" not in body["prompt"]
         if stg == "script":
@@ -394,6 +394,13 @@ def test_per_task_account_and_fallback_routing_selection(phase2_env, monkeypatch
 
     def fake_gemini(prompt_text: str, account_key: str | None = None) -> AdapterResult:
         calls.append(("gemini", account_key))
+        if account_key == "primary":
+            return AdapterResult(
+                status="PAUSED_FOR_HUMAN",
+                pause_reason="LIMIT_REACHED",
+                message="Primary Gemini rate limit reached.",
+                data={"account_key": account_key},
+            )
         return AdapterResult(
             status="SUCCEEDED",
             message="Generated via backup account.",
@@ -414,7 +421,12 @@ def test_per_task_account_and_fallback_routing_selection(phase2_env, monkeypatch
     )
     assert run_res.status_code == 200, run_res.text
     rj = run_res.json()
-    assert calls == [("claude", "primary"), ("gemini", "backup_acct")]
+    assert calls == [
+        ("claude", "primary"),
+        ("gemini", "primary"),
+        ("claude", "backup_acct"),
+        ("gemini", "backup_acct"),
+    ]
     assert rj["status"] == "SUCCEEDED"
     assert rj["data"]["used_service"] == "gemini"
     assert rj["data"]["used_account"] == "backup_acct"
@@ -578,6 +590,7 @@ def test_flow_and_image_gen_respect_channel_brain_primary_account_routing(phase2
         json={"kind": "thumbnail", "scene_hint": "strict side profile push-up check"},
     )
     assert tp.status_code == 200
-    assert "#050505" in tp.json()["prompt"]
+    assert "matte pitch-black scratchboard" in tp.json()["prompt"].lower()
+    assert "#" not in tp.json()["prompt"]
     assert "13226461849445275984.png" in tp.json()["prompt"]
     assert "L1 · 2-1-1 TEMPO" in tp.json()["prompt"]

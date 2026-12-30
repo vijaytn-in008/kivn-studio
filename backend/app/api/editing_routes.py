@@ -1695,32 +1695,54 @@ def auto_assemble_from_timing(
     hud_path: Path | None = None
     hud_enabled = bool(include_hud and editing_prof.get("hud_header_enabled", is_calkith))
     if hud_enabled:
-        first_tempo = next((s.get("tempo_cue") for s in pkt_scenes.values() if s.get("tempo_cue")), "L1 · CONTROLLED TEMPO")
+        from app.adapters.video_editor.ass_captions import format_hud_level_tempo_badge, format_hud_short_title
+
+        first_tempo = next((s.get("tempo_cue") for s in pkt_scenes.values() if s.get("tempo_cue")), "L1 · 2-1-1 TEMPO")
         hud_dest = _proj_dir(project_id, "frames") / "hud_overlay.png"
         hud_path = render_hud_overlay_png(
             hud_dest,
-            exercise_title=project.title,
-            badge_text=str(first_tempo),
+            exercise_title=format_hud_short_title(project.title, max_chars=24),
+            badge_text=format_hud_level_tempo_badge(str(first_tempo)),
             width=preset["width"],
             hud_style=editing_prof.get("hud_style"),
         )
 
     envelope_defs = dict(audio_prof.get("music_envelopes") or {})
     music_envelope_segments: list[dict[str, Any]] = []
+    stinger_start_sec = 0.0
     for t_item in timing_data.get("scenes") or []:
         s_no = int(t_item.get("scene_number") or 0)
         p_item = pkt_scenes.get(s_no) or {}
+        cue = str(t_item.get("music_cue") or p_item.get("music_cue") or "SUBTLE_BED").upper()
         mode = str(t_item.get("music_envelope") or p_item.get("music_envelope") or "REDUCE").upper()
         m_cfg = dict(envelope_defs.get(mode) or {})
+        st_sec = round(float(t_item.get("start_ms") or 0) / 1000.0, 3)
+        if cue == "ELEVATE_SWELL" and stinger_start_sec == 0.0:
+            stinger_start_sec = st_sec
         music_envelope_segments.append(
             {
                 "scene_number": s_no,
-                "start_sec": round(float(t_item.get("start_ms") or 0) / 1000.0, 3),
+                "start_sec": st_sec,
                 "end_sec": round(float(t_item.get("end_ms") or 1000) / 1000.0, 3),
                 "mode": mode,
-                "mute_drop_sec": float(m_cfg.get("mute_drop_sec") or 0.4),
+                "music_cue": cue,
+                "mute_drop_sec": float(m_cfg.get("mute_drop_sec") or 0.35),
             }
         )
+
+    from app.models import MusicLibraryTrack
+
+    stinger_row = (
+        db.query(MusicLibraryTrack)
+        .filter_by(channel_id=project.channel_id, track_role="elevation_stinger", approved=True)
+        .order_by(MusicLibraryTrack.id.desc())
+        .first()
+    )
+    stinger_path = (
+        (settings.data_dir / stinger_row.file_path).resolve()
+        if (stinger_row and stinger_row.file_path and (settings.data_dir / stinger_row.file_path).resolve().exists())
+        else None
+    )
 
     vo_rel = timing_data.get("voiceover_master_path") or tl.get("voiceover_path")
     vo_path = (settings.data_dir / vo_rel).resolve() if vo_rel else None
@@ -1736,7 +1758,7 @@ def auto_assemble_from_timing(
         style_grade = "natural"
     cut_sec = float(editing_prof.get("cut_transition_sec") or 0.0)
     fade_in_sec = float(audio_prof.get("fade_in_sec") or 0.25)
-    fade_out_sec = float(audio_prof.get("fade_out_sec") or 1.5)
+    fade_out_sec = float(audio_prof.get("fade_out_sec") or 1.2)
 
     out_mp4 = _proj_dir(project_id, "renders") / f"auto_{_utcnow().strftime('%Y%m%d_%H%M%S')}.mp4"
     res = FFmpegVideoEditor().render(
@@ -1759,6 +1781,8 @@ def auto_assemble_from_timing(
             music_fade_in_sec=fade_in_sec,
             music_fade_out_sec=fade_out_sec,
             music_envelope_segments=music_envelope_segments,
+            elevation_stinger_path=stinger_path,
+            elevation_stinger_start_sec=stinger_start_sec,
             style_grade=style_grade,
             preset_name=preset["name"],
         )

@@ -22,6 +22,29 @@
   ],
   "generating_selectors": [
     "button[aria-label*='Stop response']",
-    "mat-progress-bar"
+    "button[aria-label*='Stop generating']",
+    "button[aria-label*='Stop']",
+    "button.stop-button",
+    "button:has(mat-icon[fonticon='stop'])",
+    "mat-icon[fonticon='stop']",
+    "mat-progress-bar",
+    "mat-spinner"
+  ],
+  "file_input_selectors": [
+    "input[type='file'][accept*='image']",
+    "input[type='file'][multiple]",
+    "input[type='file']"
+  ],
+  "upload_trigger_selectors": [
+    "button[aria-label*='Open upload']",
+    "button[aria-label*='Upload']",
+    "button[aria-label*='Add files']",
+    "button[aria-label*='Attach']",
+    "button[aria-label*='Add']"
+  ],
+  "upload_submenu_selectors": [
+    "[role='menuitem']:has-text('Upload files')",
+    "button:has-text('Upload files')",
+    "[role='menuitem']:has-text('Upload')"
   ]
 }

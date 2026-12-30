@@ -467,10 +467,18 @@ def test_viral_research_unverified_honesty_synthesis_and_promote_to_gate1(viral_
     assert p_data["stage"] == "SCRIPT_REVIEW"
     assert p_data["project_id"] > 0
 
-    # Save researched insights straight into Channel Brain & verify prompt injection
-    sv_res = client.post(
+    # Blind Save-All with no checked rules is blocked (HTTP 400); selective push succeeds
+    blind_res = client.post(
         f"/api/brain/channels/{cal.id}/viral-research/save-to-brain",
         json={"report_id": rep["id"]},
+    )
+    assert blind_res.status_code == 400
+    sv_res = client.post(
+        f"/api/brain/channels/{cal.id}/viral-research/save-to-brain",
+        json={
+            "report_id": rep["id"],
+            "selected_ids": [rep["staged_takeaways"][0]["id"]],
+        },
     )
     assert sv_res.status_code == 200
     sv_body = sv_res.json()

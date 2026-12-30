@@ -11,23 +11,33 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.adapters.research.adapter import fetch_permitted_url
 from app.adapters.tts.kokoro_backend import VOICE_CATALOG, synthesize_voiceover
 from app.brain_service import (
+    DEFAULT_CALKITH_EMOTIONS,
+    DEFAULT_CALKITH_MUSIC_PRESETS,
     assemble_stage_prompt,
+    build_chatgpt_validation_prompt,
+    build_gemini_discovery_prompt,
     check_asset_cooldown,
     check_idea_repetition,
     decide_memory_event,
+    duplicate_project_error_payload,
+    find_duplicate_project,
     get_assets_readiness,
     get_or_seed_channel_brain,
     normalize_ai_routing,
     normalize_audio_profile,
     normalize_editing_profile,
     normalize_emotions_list,
+    normalize_project_title,
     normalize_props_library,
+    normalize_researched_pattern_rules,
     normalize_visual_kit,
     record_asset_usage,
+    sync_researched_patterns_bible,
 )
 from app.config import settings
 from app.db import get_db
@@ -40,7 +50,10 @@ from app.models import (
     ChannelMemoryEvent,
     DomainLibraryEntry,
     MusicLibraryTrack,
+    ProductionPacket,
+    Project,
     ResearchImportBatch,
+    ResearchSession,
 )
 from app.research_importer import (
     RESEARCH_CATEGORIES,
@@ -150,6 +163,7 @@ def _serialize_brain(db: Session, brain: ChannelBrain) -> dict[str, Any]:
         "review_status": brain.review_status,
         "seeded_notes": brain.seeded_notes,
         "bible": brain.bible or {},
+        "researched_pattern_rules": normalize_researched_pattern_rules(brain.bible),
         "visual_kit": normalize_visual_kit(
             brain.visual_kit,
             is_calkith=is_calkith,
@@ -196,11 +210,13 @@ def _serialize_brain(db: Session, brain: ChannelBrain) -> dict[str, Any]:
                 "prompt": m.prompt,
                 "file_path": m.file_path,
                 "plan_note": m.plan_note,
+                "track_role": getattr(m, "track_role", "primary_bed") or "primary_bed",
                 "approved": m.approved,
                 "created_at": m.created_at.isoformat() if m.created_at else None,
             }
             for m in music_tracks
         ],
+        "music_presets": DEFAULT_CALKITH_MUSIC_PRESETS if is_calkith else [],
         "memory": [
             {
                 "id": ev.id,
@@ -300,6 +316,34 @@ def update_channel_brain(channel_id: int, payload: BrainUpdateIn, db: Session = 
                     is_calkith=is_calkith,
                     channel_name=(channel.name if channel else ""),
                 )
+            elif field == "bible":
+                prev_bible = dict(brain.bible or {})
+                merged_bible = dict(val or {})
+                if "researched_pattern_rules" not in merged_bible and prev_bible.get("researched_pattern_rules"):
+                    # Preserve structured ACTIVE/MUTED states when user saves unrelated Bible fields
+                    merged_bible["researched_pattern_rules"] = prev_bible["researched_pattern_rules"]
+                    if "researched_patterns" in merged_bible:
+                        # Sync any manually added plain lines from the textarea without dropping muted items
+                        prev_rules = normalize_researched_pattern_rules(merged_bible)
+                        seen_low = {r["text"].lower() for r in prev_rules}
+                        for raw_ln in merged_bible.get("researched_patterns") or []:
+                            txt = str(raw_ln).strip()
+                            if txt and txt.lower() not in seen_low:
+                                seen_low.add(txt.lower())
+                                prev_rules.append(
+                                    {
+                                        "id": f"manual_{uuid.uuid4().hex[:8]}",
+                                        "text": txt,
+                                        "status": "ACTIVE",
+                                        "tag": "manual",
+                                        "source_report_id": None,
+                                        "source_teardown_id": None,
+                                        "memory_event_id": None,
+                                        "created_at": _utcnow().isoformat(),
+                                    }
+                                )
+                        merged_bible = sync_researched_patterns_bible(merged_bible, prev_rules)
+                val = merged_bible
             setattr(brain, field, val)
     if payload.editing_profile_json is not None:
         brain.editing_profile_json = normalize_editing_profile(payload.editing_profile_json, is_calkith=is_calkith)
@@ -621,17 +665,21 @@ class MusicTrackIn(BaseModel):
     prompt: str = ""
     file_path: str = ""
     plan_note: str = "Verify Google AI Pro/Plus commercial rights before monetizing"
+    track_role: str = "primary_bed"  # primary_bed | elevation_stinger
     approved: bool = True
 
 
 @router.post("/channels/{channel_id}/music-tracks", status_code=201)
 def add_music_track(channel_id: int, payload: MusicTrackIn, db: Session = Depends(get_db)):
     get_or_seed_channel_brain(db, channel_id)
-    row = MusicLibraryTrack(channel_id=channel_id, **payload.model_dump())
+    role = payload.track_role if payload.track_role in ("primary_bed", "elevation_stinger") else "primary_bed"
+    data = payload.model_dump()
+    data["track_role"] = role
+    row = MusicLibraryTrack(channel_id=channel_id, **data)
     db.add(row)
     db.commit()
     db.refresh(row)
-    return {"id": row.id, "channel_id": row.channel_id, "title": row.title}
+    return {"id": row.id, "channel_id": row.channel_id, "title": row.title, "track_role": row.track_role}
 
 
 @router.delete("/music-tracks/{track_id}")
@@ -1560,3 +1608,729 @@ def apply_research_preview(channel_id: int, batch_id: int, payload: ApplyResearc
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+class ResearchedPatternUpdateIn(BaseModel):
+    status: str = Field(pattern="^(ACTIVE|MUTED|active|muted)$")
+
+
+@router.put("/channels/{channel_id}/researched-patterns/{rule_id}")
+def toggle_researched_pattern_rule(
+    channel_id: int,
+    rule_id: str,
+    payload: ResearchedPatternUpdateIn,
+    db: Session = Depends(get_db),
+):
+    """Toggle a previously adopted research rule between ACTIVE and MUTED without deleting source reports."""
+    brain = get_or_seed_channel_brain(db, channel_id)
+    rules = normalize_researched_pattern_rules(brain.bible)
+    next_status = payload.status.upper()
+    target = None
+    for r in rules:
+        if r["id"] == rule_id:
+            r["status"] = next_status
+            target = r
+            break
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Researched pattern rule '{rule_id}' not found.")
+
+    if target.get("memory_event_id"):
+        mem = db.query(ChannelMemoryEvent).filter_by(id=int(target["memory_event_id"]), channel_id=channel_id).first()
+        if mem:
+            mem.status = "ACCEPTED" if next_status == "ACTIVE" else "MUTED"
+    else:
+        for mem in (
+            db.query(ChannelMemoryEvent)
+            .filter_by(channel_id=channel_id, event_type="research_note")
+            .all()
+        ):
+            if (mem.proposed_rule or "").strip().lower() == target["text"].strip().lower():
+                mem.status = "ACCEPTED" if next_status == "ACTIVE" else "MUTED"
+
+    brain.bible = sync_researched_patterns_bible(brain.bible or {}, rules)
+    flag_modified(brain, "bible")
+    db.add(
+        AgentLog(
+            level="INFO",
+            adapter="channel_brain",
+            message=f"Set researched pattern rule '{rule_id}' on channel #{channel_id} to {next_status}.",
+        )
+    )
+    db.commit()
+    return {
+        "channel_id": channel_id,
+        "updated_rule": target,
+        "researched_pattern_rules": rules,
+        "researched_patterns": brain.bible["researched_patterns"],
+    }
+@router.delete("/channels/{channel_id}/researched-patterns/{rule_id}")
+def delete_researched_pattern_rule(
+    channel_id: int,
+    rule_id: str,
+    db: Session = Depends(get_db),
+):
+    """Remove an adopted research rule from Channel Brain while preserving original teardown reports."""
+    brain = get_or_seed_channel_brain(db, channel_id)
+    rules = normalize_researched_pattern_rules(brain.bible)
+    removed = next((r for r in rules if r["id"] == rule_id), None)
+    if removed is None:
+        raise HTTPException(status_code=404, detail=f"Researched pattern rule '{rule_id}' not found.")
+    remaining = [r for r in rules if r["id"] != rule_id]
+
+    if removed.get("memory_event_id"):
+        mem = db.query(ChannelMemoryEvent).filter_by(id=int(removed["memory_event_id"]), channel_id=channel_id).first()
+        if mem:
+            mem.status = "DISCARDED"
+    else:
+        for mem in (
+            db.query(ChannelMemoryEvent)
+            .filter_by(channel_id=channel_id, event_type="research_note")
+            .all()
+        ):
+            if (mem.proposed_rule or "").strip().lower() == removed["text"].strip().lower():
+                mem.status = "DISCARDED"
+
+    brain.bible = sync_researched_patterns_bible(brain.bible or {}, remaining)
+    flag_modified(brain, "bible")
+    db.add(
+        AgentLog(
+            level="INFO",
+            adapter="channel_brain",
+            message=f"Removed researched pattern rule '{rule_id}' from channel #{channel_id} (source report preserved).",
+        )
+    )
+    db.commit()
+    return {
+        "deleted": True,
+        "rule_id": rule_id,
+        "channel_id": channel_id,
+        "researched_pattern_rules": remaining,
+        "researched_patterns": brain.bible["researched_patterns"],
+    }
+
+
+# --- Module 1: Reusable 2-Stage Viral Research Engine (Gemini -> ChatGPT -> Selective Ingestion) ---
+
+def _serialize_research_session(row: ResearchSession) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "channel_id": row.channel_id,
+        "focus_hint": row.focus_hint,
+        "gemini_prompt": row.gemini_prompt,
+        "gemini_raw_json": row.gemini_raw_json,
+        "gemini_parsed_json": row.gemini_parsed_json or {},
+        "chatgpt_prompt": row.chatgpt_prompt,
+        "chatgpt_raw_json": row.chatgpt_raw_json,
+        "chatgpt_validated_json": row.chatgpt_validated_json or {},
+        "push_status": row.push_status or "REVIEW_ONLY",
+        "pushed_rule_ids": row.pushed_rule_ids or [],
+        "promoted_project_ids": row.promoted_project_ids or [],
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@router.get("/channels/{channel_id}/research-sessions")
+def list_research_sessions(channel_id: int, db: Session = Depends(get_db)):
+    get_or_seed_channel_brain(db, channel_id)
+    rows = (
+        db.query(ResearchSession)
+        .filter_by(channel_id=channel_id)
+        .order_by(ResearchSession.id.desc())
+        .limit(12)
+        .all()
+    )
+    return {"channel_id": channel_id, "sessions": [_serialize_research_session(r) for r in rows]}
+
+
+class GeminiPromptReqIn(BaseModel):
+    focus_hint: str = ""
+
+
+@router.post("/channels/{channel_id}/research-sessions/gemini-prompt", status_code=201)
+def create_gemini_research_session(channel_id: int, payload: GeminiPromptReqIn, db: Session = Depends(get_db)):
+    """Stage 1 — Build Gemini Deep Competitor Research prompt with published-topic exclusions."""
+    try:
+        built = build_gemini_discovery_prompt(db, channel_id, focus_hint=payload.focus_hint)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    row = ResearchSession(
+        channel_id=channel_id,
+        focus_hint=built["niche_focus"],
+        gemini_prompt=built["prompt"],
+        push_status="REVIEW_ONLY",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _serialize_research_session(row)
+
+
+class SaveGeminiJsonIn(BaseModel):
+    session_id: int | None = None
+    focus_hint: str = ""
+    raw_json: str = Field(min_length=2)
+
+
+@router.post("/channels/{channel_id}/research-sessions/save-gemini")
+def save_gemini_research_output(channel_id: int, payload: SaveGeminiJsonIn, db: Session = Depends(get_db)):
+    """Save Gemini Stage 1 JSON and automatically build the Stage 2 ChatGPT Validation prompt."""
+    from app.adapters.youtube_research.adapter import extract_json_payload
+
+    get_or_seed_channel_brain(db, channel_id)
+    try:
+        parsed = extract_json_payload(payload.raw_json)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=422, detail=f"Invalid Gemini research JSON: {exc}") from exc
+
+    row = (
+        db.query(ResearchSession).filter_by(id=payload.session_id, channel_id=channel_id).first()
+        if payload.session_id
+        else None
+    )
+    if not row:
+        built_g = build_gemini_discovery_prompt(db, channel_id, focus_hint=payload.focus_hint)
+        row = ResearchSession(
+            channel_id=channel_id,
+            focus_hint=built_g["niche_focus"],
+            gemini_prompt=built_g["prompt"],
+            push_status="REVIEW_ONLY",
+        )
+        db.add(row)
+        db.flush()
+
+    row.gemini_raw_json = payload.raw_json.strip()[:50000]
+    row.gemini_parsed_json = parsed
+    row.chatgpt_prompt = build_chatgpt_validation_prompt(db, channel_id, row.gemini_raw_json)["prompt"]
+    row.push_status = row.push_status or "REVIEW_ONLY"
+    db.commit()
+    db.refresh(row)
+    return _serialize_research_session(row)
+
+
+@router.post("/channels/{channel_id}/research-sessions/{session_id}/chatgpt-prompt")
+def build_session_chatgpt_prompt(channel_id: int, session_id: int, db: Session = Depends(get_db)):
+    row = db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Research session not found.")
+    if not (row.gemini_raw_json or "").strip():
+        raise HTTPException(status_code=400, detail="Paste Gemini Stage 1 JSON first.")
+    built = build_chatgpt_validation_prompt(db, channel_id, row.gemini_raw_json)
+    row.chatgpt_prompt = built["prompt"]
+    db.commit()
+    db.refresh(row)
+    return _serialize_research_session(row)
+
+
+class SaveChatGPTValidationIn(BaseModel):
+    raw_json: str = Field(min_length=2)
+
+
+@router.post("/channels/{channel_id}/research-sessions/{session_id}/save-chatgpt")
+def save_chatgpt_validation_output(
+    channel_id: int,
+    session_id: int,
+    payload: SaveChatGPTValidationIn,
+    db: Session = Depends(get_db),
+):
+    """Save ChatGPT Stage 2 validated JSON (ALWAYS REVIEW_ONLY — NEVER auto-pushes into Channel Brain)."""
+    from app.adapters.youtube_research.adapter import extract_json_payload
+
+    row = db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Research session not found.")
+    try:
+        parsed = extract_json_payload(payload.raw_json)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=422, detail=f"Invalid ChatGPT validation JSON: {exc}") from exc
+
+    # Normalize verdicts & feasibility enums safely
+    for pat in parsed.get("validated_patterns") or []:
+        if isinstance(pat, dict):
+            v = str(pat.get("verdict") or "MODIFY").upper().strip()
+            pat["verdict"] = v if v in ("APPROVE", "MODIFY", "REJECT") else "MODIFY"
+            f = str(pat.get("flow_render_feasibility") or "medium").lower().strip()
+            pat["flow_render_feasibility"] = f if f in ("high", "medium", "low") else "medium"
+            try:
+                pat["retention_score"] = max(1, min(10, int(pat.get("retention_score") or 5)))
+            except (TypeError, ValueError):
+                pat["retention_score"] = 5
+    for tp in parsed.get("validated_topics") or []:
+        if isinstance(tp, dict):
+            v = str(tp.get("verdict") or "MODIFY").upper().strip()
+            tp["verdict"] = v if v in ("APPROVE", "MODIFY", "REJECT") else "MODIFY"
+            f = str(tp.get("flow_render_feasibility") or "medium").lower().strip()
+            tp["flow_render_feasibility"] = f if f in ("high", "medium", "low") else "medium"
+            try:
+                tp["retention_score"] = max(1, min(10, int(tp.get("retention_score") or 5)))
+            except (TypeError, ValueError):
+                tp["retention_score"] = 5
+
+    row.chatgpt_raw_json = payload.raw_json.strip()[:50000]
+    row.chatgpt_validated_json = parsed
+    row.push_status = "REVIEW_ONLY"
+    flag_modified(row, "chatgpt_validated_json")
+    db.add(
+        AgentLog(
+            level="INFO",
+            adapter="research_session",
+            message=f"Saved Stage 2 ChatGPT validation on ResearchSession #{row.id} (REVIEW_ONLY — Channel Brain untouched).",
+        )
+    )
+    db.commit()
+    db.refresh(row)
+    return _serialize_research_session(row)
+
+
+class SessionPushSelectedIn(BaseModel):
+    selected_patterns: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@router.post("/channels/{channel_id}/research-sessions/{session_id}/push-selected")
+def push_selected_session_patterns(
+    channel_id: int,
+    session_id: int,
+    payload: SessionPushSelectedIn,
+    db: Session = Depends(get_db),
+):
+    """Selectively append ONLY explicitly checked validated patterns to Channel Brain."""
+    row = db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Research session not found.")
+    if not payload.selected_patterns:
+        raise HTTPException(status_code=400, detail="Select at least 1 validated pattern before pushing to Channel Brain.")
+
+    brain = get_or_seed_channel_brain(db, channel_id)
+    bible = dict(brain.bible or {})
+    rules = normalize_researched_pattern_rules(bible)
+    seen = {r["text"].strip().lower() for r in rules}
+    now_iso = _utcnow().isoformat()
+    added: list[dict[str, Any]] = []
+    for item in payload.selected_patterns:
+        txt = str(item.get("text") or "").strip()
+        if not txt or txt.lower() in seen:
+            continue
+        seen.add(txt.lower())
+        mem = ChannelMemoryEvent(
+            channel_id=channel_id,
+            event_type="research_note",
+            title=f"Validated Pattern (Session #{row.id})",
+            topic=txt[:160],
+            reason="Explicitly pushed from 2-Stage Research Session",
+            proposed_rule=txt,
+            status="ACCEPTED",
+            source="research_session_validated",
+        )
+        db.add(mem)
+        db.flush()
+        rule_obj = {
+            "id": f"rs_{uuid.uuid4().hex[:8]}",
+            "text": txt,
+            "status": "ACTIVE",
+            "tag": str(item.get("verdict") or "APPROVE").lower(),
+            "source_report_id": row.id,
+            "source_teardown_id": None,
+            "memory_event_id": mem.id,
+            "created_at": now_iso,
+        }
+        rules.append(rule_obj)
+        added.append(rule_obj)
+
+    brain.bible = sync_researched_patterns_bible(bible, rules[-50:])
+    flag_modified(brain, "bible")
+    pushed_ids = list(row.pushed_rule_ids or []) + [a["id"] for a in added]
+    row.pushed_rule_ids = pushed_ids
+    total_pats = len((row.chatgpt_validated_json or {}).get("validated_patterns") or [])
+    row.push_status = "PUSHED" if (total_pats > 0 and len(pushed_ids) >= total_pats) else "PARTIALLY_PUSHED"
+    flag_modified(row, "pushed_rule_ids")
+    db.commit()
+    return {
+        "added_count": len(added),
+        "added_rules": added,
+        "session": _serialize_research_session(row),
+        "researched_pattern_rules": brain.bible["researched_pattern_rules"],
+    }
+
+
+class PromoteValidatedTopicIn(BaseModel):
+    topic_index: int = 0
+    topic_override: dict[str, Any] | None = None
+
+
+@router.post("/channels/{channel_id}/research-sessions/{session_id}/promote-topic", status_code=201)
+def promote_validated_session_topic(
+    channel_id: int,
+    session_id: int,
+    payload: PromoteValidatedTopicIn,
+    db: Session = Depends(get_db),
+):
+    """Promote a validated topic into a new Project, pre-filling hooks, orbital camera plan, music arc, emotions & SEO."""
+    from app.packet_service import get_or_build_packet_record, sync_packet_to_project_tables
+
+    row = db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Research session not found.")
+    topics = list((row.chatgpt_validated_json or {}).get("validated_topics") or [])
+    topic = payload.topic_override or (topics[payload.topic_index] if 0 <= payload.topic_index < len(topics) else None)
+    if not isinstance(topic, dict) or not str(topic.get("title") or "").strip():
+        raise HTTPException(status_code=400, detail="Valid validated topic not found.")
+
+    title = str(topic["title"]).strip()[:240]
+    concept_key = f"rs:{row.id}:{normalize_project_title(title)[:60]}"
+    existing = find_duplicate_project(db, channel_id, title=title, source_concept_key=concept_key)
+    if existing:
+        raise HTTPException(status_code=409, detail=duplicate_project_error_payload(existing))
+
+    brain = get_or_seed_channel_brain(db, channel_id)
+    fmt = "long" if brain.default_format == "long" else "short"
+    budget = dict(brain.production_budget or {})
+    target_dur = int(budget.get("default_short_duration_sec", 32) if fmt == "short" else budget.get("default_long_duration_sec", 420))
+
+    proj = Project(
+        channel_id=channel_id,
+        source_concept_key=concept_key[:220],
+        title=title,
+        format=fmt,
+        target_duration_sec=target_dur,
+        stage="SCRIPT_REVIEW",
+    )
+    db.add(proj)
+    db.flush()
+
+    pkt = get_or_build_packet_record(db, proj.id)
+    pkt.concept = {
+        "title": title,
+        "hook": str(topic.get("hook_spoken") or topic.get("hook_visual") or "").strip(),
+        "angle": str(topic.get("topic_exercise") or title).strip(),
+        "teaching_point": str(topic.get("topic_exercise") or title).strip(),
+        "hook_placement": "Frame 1 (0.0s–2.5s)",
+        "validated_research": {
+            "session_id": row.id,
+            "hook_visual": str(topic.get("hook_visual") or "").strip(),
+            "hook_spoken": str(topic.get("hook_spoken") or "").strip(),
+            "hook_text": str(topic.get("hook_text") or "").strip(),
+            "narration_cadence": str(topic.get("narration_cadence") or "").strip(),
+            "camera_plan": topic.get("camera_plan") or [],
+            "elevated_music_arc": str(topic.get("elevated_music_arc") or "").strip(),
+            "subject_emotions": topic.get("subject_emotions") or [],
+            "props_in_scene": topic.get("props_in_scene") or [],
+            "description_template": str(topic.get("description_template") or "").strip(),
+            "seo_keywords": topic.get("seo_keywords") or [],
+        },
+    }
+    pkt.full_script = {
+        "objective": str(topic.get("topic_exercise") or title).strip(),
+        "opening_hook": str(topic.get("hook_spoken") or "").strip(),
+        "full_narration": "",
+        "closing_cta": "",
+        "loop_or_pinned_comment": str(topic.get("pinned_comment_question") or "").strip(),
+    }
+    pkt.seo_json = {
+        "title": title,
+        "description": str(topic.get("description_template") or "").strip(),
+        "hashtags": list(topic.get("hashtags") or []),
+        "tags": list(topic.get("seo_keywords") or []),
+        "pinned_comment_question": str(topic.get("pinned_comment_question") or "").strip(),
+    }
+    flag_modified(pkt, "concept")
+    flag_modified(pkt, "seo_json")
+    sync_packet_to_project_tables(db, pkt, proj)
+
+    prom_ids = list(row.promoted_project_ids or [])
+    if proj.id not in prom_ids:
+        prom_ids.append(proj.id)
+    row.promoted_project_ids = prom_ids
+    flag_modified(row, "promoted_project_ids")
+    db.add(
+        AgentLog(
+            project_id=proj.id,
+            level="INFO",
+            adapter="research_session",
+            message=f"Promoted validated topic '{title}' from ResearchSession #{row.id} into Project #{proj.id}.",
+        )
+    )
+    db.commit()
+    db.refresh(proj)
+    return {
+        "project_id": proj.id,
+        "project_title": proj.title,
+        "stage": proj.stage,
+        "packet_id": pkt.id,
+        "validated_research": pkt.concept["validated_research"],
+        "seo": pkt.seo_json,
+    }
+
+
+@router.post("/channels/{channel_id}/emotions/{emotion_key}/reset-prompt")
+def reset_emotion_default_prompt(channel_id: int, emotion_key: str, db: Session = Depends(get_db)):
+    """Non-destructively reset an emotion card's default prompt & facial cues (NEVER deletes uploaded image)."""
+    brain = get_or_seed_channel_brain(db, channel_id)
+    ek = re.sub(r"[^a-z0-9_]+", "_", emotion_key.strip().lower()).strip("_")
+    default_card = next((c for c in DEFAULT_CALKITH_EMOTIONS if c["emotion_key"] == ek), None)
+    if not default_card:
+        raise HTTPException(status_code=404, detail=f"No built-in default prompt found for emotion '{ek}'.")
+    cards = normalize_emotions_list(brain.emotions_json, is_calkith=True)
+    updated = None
+    for c in cards:
+        if c["emotion_key"] == ek:
+            c["facial_cues"] = default_card["facial_cues"]
+            c["body_cues"] = default_card["body_cues"]
+            c["generation_prompt"] = default_card["generation_prompt"]
+            # Preserve reference_image_asset_id and status strictly!
+            updated = c
+            break
+    if updated is None:
+        cards.append(dict(default_card))
+        updated = cards[-1]
+    brain.emotions_json = cards
+    flag_modified(brain, "emotions_json")
+    db.add(AgentLog(level="INFO", adapter="emotions_pack", message=f"Reset default prompt for emotion '{ek}' on channel #{channel_id} (uploaded image preserved)."))
+    db.commit()
+    return {"channel_id": channel_id, "emotion": updated, "emotions": _serialize_emotions(db, brain, is_calkith=True)}
+
+
+def _normalize_chatgpt_validation(parsed: dict[str, Any]) -> dict[str, Any]:
+    for pat in parsed.get("validated_patterns") or []:
+        if isinstance(pat, dict):
+            v = str(pat.get("verdict") or "MODIFY").upper().strip()
+            pat["verdict"] = v if v in ("APPROVE", "MODIFY", "REJECT") else "MODIFY"
+            f = str(pat.get("flow_render_feasibility") or "medium").lower().strip()
+            pat["flow_render_feasibility"] = f if f in ("high", "medium", "low") else "medium"
+            try:
+                pat["retention_score"] = max(1, min(10, int(pat.get("retention_score") or 5)))
+            except (TypeError, ValueError):
+                pat["retention_score"] = 5
+    for tp in parsed.get("validated_topics") or []:
+        if isinstance(tp, dict):
+            v = str(tp.get("verdict") or "MODIFY").upper().strip()
+            tp["verdict"] = v if v in ("APPROVE", "MODIFY", "REJECT") else "MODIFY"
+            f = str(tp.get("flow_render_feasibility") or "medium").lower().strip()
+            tp["flow_render_feasibility"] = f if f in ("high", "medium", "low") else "medium"
+            try:
+                tp["retention_score"] = max(1, min(10, int(tp.get("retention_score") or 5)))
+            except (TypeError, ValueError):
+                tp["retention_score"] = 5
+    return parsed
+
+
+def _get_or_create_research_session(
+    db: Session,
+    channel_id: int,
+    *,
+    session_id: int | None = None,
+    focus_hint: str = "",
+) -> ResearchSession:
+    row = (
+        db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
+        if session_id
+        else None
+    )
+    if row:
+        if focus_hint.strip() and not row.focus_hint:
+            row.focus_hint = focus_hint.strip()
+        return row
+    built = build_gemini_discovery_prompt(db, channel_id, focus_hint=focus_hint)
+    row = ResearchSession(
+        channel_id=channel_id,
+        focus_hint=built["niche_focus"],
+        gemini_prompt=built["prompt"],
+        push_status="REVIEW_ONLY",
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _resolve_research_account(db: Session, channel_id: int, service_key: str) -> str | None:
+    brain = get_or_seed_channel_brain(db, channel_id)
+    routing = normalize_ai_routing(brain.ai_routing)
+    res_route = routing.get("research") or {}
+    if str(res_route.get("primary") or "").lower() == service_key and str(res_route.get("primary_account") or "").strip():
+        return str(res_route["primary_account"]).strip()
+    if str(res_route.get("fallback_account") or "").strip() and service_key in (res_route.get("fallback") or []):
+        return str(res_route["fallback_account"]).strip()
+    return None
+
+
+class RunResearchStageIn(BaseModel):
+    session_id: int | None = None
+    focus_hint: str = ""
+    gemini_account_key: str | None = None
+    chatgpt_account_key: str | None = None
+
+
+@router.post("/channels/{channel_id}/research-sessions/run-gemini")
+def run_gemini_discovery_in_browser(channel_id: int, payload: RunResearchStageIn, db: Session = Depends(get_db)):
+    """Stage 1: Push Gemini prompt to Gemini browser, wait for response, save JSON & auto-build ChatGPT prompt."""
+    from app.adapters.gemini import adapter as gemini_adapter
+    from app.adapters.youtube_research.adapter import extract_json_payload
+    from app.browser.runtime import AccountAccessDenied
+
+    row = _get_or_create_research_session(db, channel_id, session_id=payload.session_id, focus_hint=payload.focus_hint)
+    if payload.focus_hint.strip():
+        built_g = build_gemini_discovery_prompt(db, channel_id, focus_hint=payload.focus_hint)
+        row.gemini_prompt = built_g["prompt"]
+        row.focus_hint = built_g["niche_focus"]
+    elif not (row.gemini_prompt or "").strip():
+        row.gemini_prompt = build_gemini_discovery_prompt(db, channel_id, focus_hint=row.focus_hint)["prompt"]
+    db.commit()
+    db.refresh(row)
+
+    acct = (payload.gemini_account_key or "").strip() or _resolve_research_account(db, channel_id, "gemini")
+    try:
+        res = gemini_adapter.run_prompt(row.gemini_prompt, account_key=acct)
+    except AccountAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    raw_text = str((res.data or {}).get("response_text") or (res.data or {}).get("output_text") or "").strip()
+    if res.status != "SUCCEEDED" and not raw_text:
+        return {
+            "status": res.status,
+            "pause_reason": res.pause_reason,
+            "message": res.message,
+            "external_url": res.external_url,
+            "screenshot_path": res.screenshot_path,
+            "data": res.data or {},
+            "session": _serialize_research_session(row),
+        }
+
+    row.gemini_raw_json = raw_text[:50000]
+    parse_ok = False
+    parse_note = ""
+    try:
+        row.gemini_parsed_json = extract_json_payload(raw_text)
+        flag_modified(row, "gemini_parsed_json")
+        parse_ok = True
+    except Exception as exc:  # noqa: BLE001
+        parse_note = f" (Incomplete/invalid JSON from Gemini: {exc})"
+    row.chatgpt_prompt = build_chatgpt_validation_prompt(db, channel_id, row.gemini_raw_json)["prompt"]
+    row.push_status = "REVIEW_ONLY"
+    db.add(AgentLog(level="WARNING" if not parse_ok else "INFO", adapter="research_session_gemini", message=f"Stage 1 Gemini finished for ResearchSession #{row.id}.{parse_note}"))
+    db.commit()
+    db.refresh(row)
+    if not parse_ok:
+        return {
+            "status": "PAUSED_FOR_HUMAN",
+            "pause_reason": "INCOMPLETE_JSON",
+            "message": f"Gemini output looks incomplete or still streaming — wait for Gemini to finish, then click 'Extract Gemini Tab' and 'Build ChatGPT Validator'.{parse_note}",
+            "session": _serialize_research_session(row),
+        }
+    return {
+        "status": "SUCCEEDED",
+        "pause_reason": None,
+        "message": "Gemini finished with valid JSON! Stage 2 ChatGPT Validator prompt is ready.",
+        "session": _serialize_research_session(row),
+    }
+
+
+@router.post("/channels/{channel_id}/research-sessions/{session_id}/run-chatgpt")
+def run_chatgpt_validation_in_browser(
+    channel_id: int,
+    session_id: int,
+    payload: RunResearchStageIn,
+    db: Session = Depends(get_db),
+):
+    """Stage 2: Push ChatGPT validator prompt to ChatGPT browser and save REVIEW_ONLY validated JSON."""
+    from app.adapters.chatgpt import adapter as chatgpt_adapter
+    from app.adapters.youtube_research.adapter import extract_json_payload
+    from app.browser.runtime import AccountAccessDenied
+
+    row = db.query(ResearchSession).filter_by(id=session_id, channel_id=channel_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Research session not found.")
+    if not (row.gemini_raw_json or "").strip():
+        raise HTTPException(status_code=400, detail="Run or paste Gemini Stage 1 output first.")
+    if not (row.chatgpt_prompt or "").strip():
+        row.chatgpt_prompt = build_chatgpt_validation_prompt(db, channel_id, row.gemini_raw_json)["prompt"]
+        db.commit()
+
+    acct = (payload.chatgpt_account_key or "").strip() or _resolve_research_account(db, channel_id, "chatgpt")
+    try:
+        res = chatgpt_adapter.run_prompt(row.chatgpt_prompt, account_key=acct)
+    except AccountAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    raw_text = str((res.data or {}).get("response_text") or (res.data or {}).get("output_text") or "").strip()
+    if res.status != "SUCCEEDED" and not raw_text:
+        return {
+            "status": res.status,
+            "pause_reason": res.pause_reason,
+            "message": res.message,
+            "external_url": res.external_url,
+            "screenshot_path": res.screenshot_path,
+            "data": res.data or {},
+            "session": _serialize_research_session(row),
+        }
+
+    row.chatgpt_raw_json = raw_text[:50000]
+    parse_ok = False
+    parse_note = ""
+    try:
+        row.chatgpt_validated_json = _normalize_chatgpt_validation(extract_json_payload(raw_text))
+        flag_modified(row, "chatgpt_validated_json")
+        parse_ok = True
+    except Exception as exc:  # noqa: BLE001
+        parse_note = f" (Saved raw output; JSON parse note: {exc})"
+    row.push_status = "REVIEW_ONLY"
+    db.add(
+        AgentLog(
+            level="INFO" if parse_ok else "WARNING",
+            adapter="research_session_chatgpt",
+            message=f"Stage 2 ChatGPT finished for ResearchSession #{row.id} (REVIEW_ONLY).{parse_note}",
+        )
+    )
+    db.commit()
+    db.refresh(row)
+    if not parse_ok:
+        return {
+            "status": "PAUSED_FOR_HUMAN",
+            "pause_reason": "INCOMPLETE_JSON",
+            "message": (
+                "ChatGPT did not return complete valid JSON yet — raw output was saved. "
+                "Wait for ChatGPT to finish, click 'Extract ChatGPT Tab', or paste the JSON manually."
+                f"{parse_note}"
+            ),
+            "external_url": res.external_url,
+            "screenshot_path": res.screenshot_path,
+            "data": res.data or {},
+            "session": _serialize_research_session(row),
+        }
+    return {
+        "status": "SUCCEEDED",
+        "pause_reason": None,
+        "message": "ChatGPT validation complete with valid JSON! Saved as REVIEW_ONLY (nothing pushed to Channel Brain).",
+        "session": _serialize_research_session(row),
+    }
+
+
+@router.post("/channels/{channel_id}/research-sessions/run-chained")
+def run_chained_gemini_then_chatgpt(channel_id: int, payload: RunResearchStageIn, db: Session = Depends(get_db)):
+    """1-Click sequential pipeline using the SAME browser account (opens ChatGPT in another tab, no restart):
+    Stage 1 Gemini -> auto-build validator -> Stage 2 ChatGPT -> REVIEW_ONLY."""
+    shared_acct = (
+        (payload.gemini_account_key or "").strip()
+        or (payload.chatgpt_account_key or "").strip()
+        or _resolve_research_account(db, channel_id, "gemini")
+        or _resolve_research_account(db, channel_id, "chatgpt")
+    )
+    shared_payload = payload.model_copy(
+        update={
+            "gemini_account_key": shared_acct,
+            "chatgpt_account_key": shared_acct,
+        }
+    )
+    g_res = run_gemini_discovery_in_browser(channel_id, shared_payload, db)
+    sess = g_res["session"]
+    if g_res["status"] != "SUCCEEDED":
+        return {
+            **g_res,
+            "shared_account_key": shared_acct,
+            "stage_reached": "gemini",
+        }
+    c_payload = shared_payload.model_copy(update={"session_id": sess["id"]})
+    c_res = run_chatgpt_validation_in_browser(channel_id, sess["id"], c_payload, db)
+    return {
+        **c_res,
+        "shared_account_key": shared_acct,
+        "stage_reached": "chatgpt" if c_res["status"] == "SUCCEEDED" else "chatgpt_paused",
+    }

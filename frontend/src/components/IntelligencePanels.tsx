@@ -2,6 +2,7 @@ import { useState } from "react";
 import { CheckCircle2, Copy, Edit3, GitCompare, Play, Plus, Search, Sparkles, XCircle } from "lucide-react";
 import { apiGet, apiSend, ProjectItem } from "../api";
 import { ChannelResearchRunner } from "./ChannelResearchRunner";
+import { ResearchEngineSection } from "./ResearchEngineSection";
 
 type NotifyFn = (kind: "ok" | "warn" | "error" | "info", msg: string) => void;
 
@@ -103,6 +104,12 @@ export function ResearchPanel({
 
   return (
     <>
+      <ResearchEngineSection
+        channelId={channelId}
+        onAfterPromote={async () => { await onRefresh(); }}
+        onNotice={onNotice}
+      />
+
       <ChannelResearchRunner
         channelId={channelId}
         projectId={projectId ? Number(projectId) : null}

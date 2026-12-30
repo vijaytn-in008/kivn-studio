@@ -543,6 +543,185 @@ export function Gate1PacketPanel({
                             </select>
                           </div>
                         )}
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                          <select
+                            className="input"
+                            title="Music Cue"
+                            style={{ height: 24, fontSize: 10.5, width: 120 }}
+                            value={sc.music_cue || "SUBTLE_BED"}
+                            onChange={(e) => {
+                              const next = [...scenes];
+                              next[idx] = { ...sc, music_cue: e.target.value };
+                              setPkt({ ...pkt, scenes: next });
+                            }}
+                          >
+                            <option value="SUDDEN_HIT">SUDDEN_HIT</option>
+                            <option value="SUBTLE_BED">SUBTLE_BED</option>
+                            <option value="MUTE_DROP">MUTE_DROP</option>
+                            <option value="ELEVATE_SWELL">ELEVATE_SWELL</option>
+                          </select>
+                          <select
+                            className="input"
+                            title="Kokoro Voice Tone"
+                            style={{ height: 24, fontSize: 10.5, width: 145 }}
+                            value={sc.voice_tone || "SLOW_TEACH"}
+                            onChange={(e) => {
+                              const next = [...scenes];
+                              next[idx] = { ...sc, voice_tone: e.target.value };
+                              setPkt({ ...pkt, scenes: next });
+                            }}
+                          >
+                            <option value="HOOK_PUNCH">HOOK_PUNCH (1.04x)</option>
+                            <option value="EMPATHETIC_MISTAKE">EMPATHETIC_MISTAKE (0.97x)</option>
+                            <option value="SLOW_TEACH">SLOW_TEACH (0.91x)</option>
+                            <option value="BREAKTHROUGH_LIFT">BREAKTHROUGH_LIFT (1.02x)</option>
+                            <option value="WARM_CLOSE">WARM_CLOSE (0.99x)</option>
+                          </select>
+                        </div>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", marginTop: 4 }}>
+                          <span className="muted" style={{ fontSize: 10 }}>Orbit:</span>
+                          <select
+                            className="input"
+                            title="Camera Start Angle"
+                            style={{ height: 24, fontSize: 10.5, width: 120 }}
+                            value={sc.camera_start_angle || "side_profile_right"}
+                            onChange={(e) => {
+                              const next = [...scenes];
+                              next[idx] = { ...sc, camera_start_angle: e.target.value };
+                              setPkt({ ...pkt, scenes: next });
+                            }}
+                          >
+                            {["front_center", "front_left_45", "front_right_45", "side_profile_left", "side_profile_right", "back_left_45", "back_right_45", "back_view", "low_angle_up", "high_angle_down", "overhead_top_down", "ground_floor_level", "tight_joint_closeup", "split_comparison"].map((a) => (
+                              <option key={a} value={a}>{a}</option>
+                            ))}
+                          </select>
+                          <span className="muted" style={{ fontSize: 10 }}>→</span>
+                          <select
+                            className="input"
+                            title="Camera Movement"
+                            style={{ height: 24, fontSize: 10.5, width: 168 }}
+                            value={sc.camera_movement || "locked_static"}
+                            onChange={(e) => {
+                              const next = [...scenes];
+                              next[idx] = { ...sc, camera_movement: e.target.value };
+                              setPkt({ ...pkt, scenes: next });
+                            }}
+                          >
+                            {["locked_static", "slow_push_in", "smooth_pull_back", "smooth_orbit_left_45", "smooth_orbit_right_45", "smooth_orbit_left_90", "smooth_orbit_right_90", "smooth_arc_top_to_down_45", "smooth_arc_top_to_down_90", "smooth_arc_bottom_to_top_45", "smooth_arc_bottom_to_top_90", "smooth_diagonal_orbit_up_right", "smooth_diagonal_orbit_up_left", "smooth_diagonal_orbit_down_right", "smooth_diagonal_orbit_down_left", "gentle_vertical_pan", "crane_up", "crane_down", "subtle_horizontal_track"].map((m) => (
+                              <option key={m} value={m}>{m}</option>
+                            ))}
+                          </select>
+                          <span className="muted" style={{ fontSize: 10 }}>→</span>
+                          <select
+                            className="input"
+                            title="Camera End Angle"
+                            style={{ height: 24, fontSize: 10.5, width: 120 }}
+                            value={sc.camera_end_angle || sc.camera_start_angle || "side_profile_right"}
+                            onChange={(e) => {
+                              const next = [...scenes];
+                              next[idx] = { ...sc, camera_end_angle: e.target.value };
+                              setPkt({ ...pkt, scenes: next });
+                            }}
+                          >
+                            {["front_center", "front_left_45", "front_right_45", "side_profile_left", "side_profile_right", "back_left_45", "back_right_45", "back_view", "low_angle_up", "high_angle_down", "overhead_top_down", "ground_floor_level", "tight_joint_closeup", "split_comparison"].map((a) => (
+                              <option key={a} value={a}>{a}</option>
+                            ))}
+                          </select>
+                          <select
+                            className="input"
+                            title="Camera Speed"
+                            style={{ height: 24, fontSize: 10.5, width: 112 }}
+                            value={sc.camera_speed || "very_slow_steady"}
+                            onChange={(e) => {
+                              const next = [...scenes];
+                              next[idx] = { ...sc, camera_speed: e.target.value };
+                              setPkt({ ...pkt, scenes: next });
+                            }}
+                          >
+                            <option value="very_slow_steady">very_slow_steady</option>
+                            <option value="smooth_cinematic">smooth_cinematic</option>
+                          </select>
+                        </div>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", marginTop: 4 }}>
+                          <span className="muted" style={{ fontSize: 10 }}>2nd Subject:</span>
+                          <select
+                            className="input"
+                            title="Secondary Drawing Subject Type"
+                            style={{ height: 24, fontSize: 10.5, width: 150 }}
+                            value={(sc.secondary_subject || {}).type || "none"}
+                            onChange={(e) => {
+                              const next = [...scenes];
+                              const curSec = sc.secondary_subject || { type: "none", description: "", placement: "" };
+                              next[idx] = { ...sc, secondary_subject: { ...curSec, type: e.target.value } };
+                              setPkt({ ...pkt, scenes: next });
+                            }}
+                          >
+                            <option value="none">none</option>
+                            <option value="ghosted_pose_comparison">ghosted_pose_comparison</option>
+                            <option value="minimal_anatomy_diagram">minimal_anatomy_diagram</option>
+                            <option value="clean_sketch_figure">clean_sketch_figure</option>
+                            <option value="progression_inset">progression_inset</option>
+                          </select>
+                          {((sc.secondary_subject || {}).type || "none") !== "none" && (
+                            <>
+                              <input
+                                className="input"
+                                placeholder="Secondary drawing description..."
+                                style={{ height: 24, fontSize: 10.5, width: 170 }}
+                                value={(sc.secondary_subject || {}).description || ""}
+                                onChange={(e) => {
+                                  const next = [...scenes];
+                                  const curSec = sc.secondary_subject || { type: "none", description: "", placement: "" };
+                                  next[idx] = { ...sc, secondary_subject: { ...curSec, description: e.target.value } };
+                                  setPkt({ ...pkt, scenes: next });
+                                }}
+                              />
+                              <input
+                                className="input"
+                                placeholder="Placement (e.g. upper-right margin)"
+                                style={{ height: 24, fontSize: 10.5, width: 150 }}
+                                value={(sc.secondary_subject || {}).placement || ""}
+                                onChange={(e) => {
+                                  const next = [...scenes];
+                                  const curSec = sc.secondary_subject || { type: "none", description: "", placement: "" };
+                                  next[idx] = { ...sc, secondary_subject: { ...curSec, placement: e.target.value } };
+                                  setPkt({ ...pkt, scenes: next });
+                                }}
+                              />
+                            </>
+                          )}
+                        </div>
+                        <details style={{ marginTop: 4 }}>
+                          <summary className="muted" style={{ fontSize: 10.5, cursor: "pointer" }}>
+                            Body Placement &amp; Sketch Art Cue
+                          </summary>
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4, marginTop: 4 }}>
+                            {[
+                              ["exercise_name", "Exercise Name"],
+                              ["body_orientation", "Body Orientation"],
+                              ["head_and_neck_placement", "Head & Neck"],
+                              ["arms_and_hands_placement", "Arms & Hands"],
+                              ["legs_and_feet_placement", "Legs & Feet"],
+                              ["glued_contact_points", "Glued Contact Points"],
+                              ["forbidden_movements", "Forbidden Movements"],
+                              ["start_motion_end", "Start -> Motion -> End"],
+                              ["sketch_art_cue", "Sketch Art Cue"],
+                            ].map(([field, lbl]) => (
+                              <input
+                                key={field}
+                                className="input"
+                                placeholder={lbl}
+                                style={{ height: 24, fontSize: 10.5 }}
+                                value={sc[field] || ""}
+                                onChange={(e) => {
+                                  const next = [...scenes];
+                                  next[idx] = { ...sc, [field]: e.target.value };
+                                  setPkt({ ...pkt, scenes: next });
+                                }}
+                              />
+                            ))}
+                          </div>
+                        </details>
                         {(pkt?.available_props || []).length > 0 && (
                           <div style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 3, alignItems: "center" }}>
                             <span className="muted" style={{ fontSize: 10 }}>Props:</span>

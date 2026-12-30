@@ -138,7 +138,7 @@ def test_kokoro_audio_first_preprocessing_caching_speed_fit_and_silent_flow(phas
     )
     assert "**" not in cleaned
     assert "forty five degrees" in cleaned
-    assert "twelve repetitions" in cleaned
+    assert "twelve reps" in cleaned
     assert "versus" in cleaned
     assert "five seconds" in cleaned
     assert "Cal-kith" in cleaned

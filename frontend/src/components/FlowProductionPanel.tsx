@@ -50,6 +50,38 @@ export function FlowProductionPanel({
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [editingLineSceneId, setEditingLineSceneId] = useState<number | null>(null);
   const [lineDraft, setLineDraft] = useState<{ duration_sec: number; narration_segment: string }>({ duration_sec: 5, narration_segment: "" });
+  const [flowUrlDraft, setFlowUrlDraft] = useState<string>("");
+  const [extraRefsByScene, setExtraRefsByScene] = useState<Record<number, string[]>>({});
+
+  const saveFlowProjectUrl = async () => {
+    setBusy("flow-url");
+    try {
+      const res = await apiSend<{ flow_project_url: string }>(`/api/flow/projects/${project.id}/flow-url`, "PUT", {
+        flow_project_url: flowUrlDraft.trim(),
+      });
+      setFlowUrlDraft(res.flow_project_url || "");
+      onNotice("ok", res.flow_project_url ? "Saved linked Google Flow project URL — Scene 2+ will reopen it automatically." : "Cleared linked Flow project URL.");
+      await loadQueue();
+    } catch (err) {
+      onNotice("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleExtraRef = (sceneId: number, assetUid: string) => {
+    setExtraRefsByScene((prev) => {
+      const cur = prev[sceneId] || [];
+      if (cur.includes(assetUid)) {
+        return { ...prev, [sceneId]: cur.filter((u) => u !== assetUid) };
+      }
+      if (cur.length >= 3) {
+        onNotice("warn", "Google Flow supports up to 3 reference images per prompt — uncheck one first.");
+        return prev;
+      }
+      return { ...prev, [sceneId]: [...cur, assetUid] };
+    });
+  };
 
   const saveSceneTiming = async (sceneId: number) => {
     setBusy(`timing-${sceneId}`);
@@ -69,6 +101,7 @@ export function FlowProductionPanel({
     try {
       const data = await apiGet<any>(`/api/flow/projects/${project.id}/queue`);
       setQueue(data);
+      setFlowUrlDraft(data?.flow_project_url || "");
       const list = data?.scenes || [];
       if (data?.active_target?.project_id === project.id && data?.active_target?.scene_id) {
         const idx = list.findIndex((s: any) => s.scene_id === data.active_target.scene_id);
@@ -165,9 +198,17 @@ export function FlowProductionPanel({
   const prepareScene = async (sceneId: number, sceneNum: number) => {
     setBusy(`prep-${sceneId}`);
     try {
-      onNotice("info", `Opening Google Flow and preparing Scene ${sceneNum} (never clicks Generate/Send)...`);
-      const res = await apiSend<any>(`/api/flow/scenes/${sceneId}/prepare-in-flow`, "POST", {});
-      onNotice(res.pause_reason === "READY_TO_GENERATE" ? "ok" : "warn", res.message);
+      const extraIds = extraRefsByScene[sceneId] || [];
+      onNotice("info", `Opening Google Flow and preparing Scene ${sceneNum} (attaching references first, never clicks Generate)...`);
+      const res = await apiSend<any>(`/api/flow/scenes/${sceneId}/prepare-in-flow`, "POST", {
+        flow_project_url: flowUrlDraft.trim() || undefined,
+        extra_reference_asset_ids: extraIds,
+      });
+      const hasAttachErr = Boolean(res?.data?.attach_errors?.length);
+      onNotice(
+        hasAttachErr ? "warn" : res.pause_reason === "READY_TO_GENERATE" ? "ok" : "warn",
+        res.message
+      );
       await loadQueue();
       await onRefresh();
     } catch (err) {
@@ -338,8 +379,30 @@ export function FlowProductionPanel({
 
         <div className="banner info">
           <span>
-            Playwright downloads and completed files in your watched Downloads folder (ignoring <code>.crdownload/.part/.tmp</code>) automatically route into the active scene below: <strong>still images attach as scene references</strong>, and <strong>videos verify with <code>ffprobe</code></strong>. Kivn Studio never clicks Flow&apos;s Send/Generate/Approve buttons.
+            Playwright downloads keep full native quality in <code>storage/downloads_captured/</code> (HTML/error files are rejected) and completed files in your watched Downloads folder auto-route to the active scene below. Kivn Studio never clicks Flow&apos;s Send/Generate/Approve buttons.
           </span>
+        </div>
+
+        {/* Linked Specific Google Flow Project URL (so Prompt #2+ reopens the exact same project) */}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+          <span className="muted" style={{ fontSize: 11.5, whiteSpace: "nowrap" }}>
+            Linked Flow Project URL:
+          </span>
+          <input
+            className="input mono"
+            style={{ flex: 1, minWidth: 260, height: 30, fontSize: 11.5 }}
+            placeholder="https://flow.google.com/project/... (auto-saved when Prepare in Flow lands inside a project)"
+            value={flowUrlDraft}
+            onChange={(e) => setFlowUrlDraft(e.target.value)}
+          />
+          <button className="btn sm" disabled={busy !== null} onClick={() => void saveFlowProjectUrl()}>
+            <Check size={12} /> {busy === "flow-url" ? "Saving..." : "Save URL"}
+          </button>
+          {flowUrlDraft.trim() && (
+            <a className="btn sm" href={flowUrlDraft.trim()} target="_blank" rel="noreferrer">
+              <ExternalLink size={12} /> Open URL
+            </a>
+          )}
         </div>
       </div>
 
@@ -374,6 +437,24 @@ export function FlowProductionPanel({
                 onClick={() => void prepareScene(activeScene.scene_id, activeScene.scene_number)}
               >
                 <Play size={12} /> {busy === `prep-${activeScene.scene_id}` ? "Preparing..." : "Prepare in Flow"}
+              </button>
+              <button
+                className="btn sm"
+                disabled={busy !== null}
+                title="Verify tricky pose for 0 Flow credits via ChatGPT Images"
+                onClick={async () => {
+                  setBusy(`sf-${activeScene.scene_id}`);
+                  try {
+                    const res = await apiSend<any>(`/api/flow/scenes/${activeScene.scene_id}/generate-start-frame`, "POST");
+                    onNotice(res.status === "SUCCEEDED" ? "ok" : "info", `Scene ${activeScene.scene_number} start frame: ${res.message}`);
+                  } catch (err) {
+                    onNotice("error", err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+              >
+                <Play size={12} /> {busy === `sf-${activeScene.scene_id}` ? "Opening..." : "Generate Start Frame (ChatGPT 0 cr)"}
               </button>
               <button
                 className="btn sm"
@@ -485,6 +566,41 @@ export function FlowProductionPanel({
                     </div>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+          {/* Extra Reference Picker for Prompt #2+ (carry Scene 1 frames / Visual Kit images into this scene) */}
+          {queue?.available_references?.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+              <span className="muted" style={{ fontSize: 11.5 }}>
+                Pick extra existing references to attach with Scene {activeScene.scene_number} (max 3 total in Flow):
+                {(extraRefsByScene[activeScene.scene_id] || []).length > 0 && (
+                  <strong style={{ color: "var(--ice-blue)", marginLeft: 6 }}>
+                    {(extraRefsByScene[activeScene.scene_id] || []).length} extra selected
+                  </strong>
+                )}
+              </span>
+              <div className="btn-row" style={{ flexWrap: "wrap", gap: 6 }}>
+                {(queue.available_references as any[]).slice(0, 24).map((ref) => {
+                  const selected = (extraRefsByScene[activeScene.scene_id] || []).includes(ref.asset_uid);
+                  return (
+                    <button
+                      key={ref.asset_uid}
+                      type="button"
+                      className={`btn sm ${selected ? "primary" : ""}`}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6, paddingLeft: 4 }}
+                      onClick={() => toggleExtraRef(activeScene.scene_id, ref.asset_uid)}
+                      title={`${ref.name} (${ref.asset_type}) — ${ref.asset_uid}`}
+                    >
+                      <img
+                        src={`/api/visual/assets/${ref.asset_id}/file`}
+                        alt={ref.name}
+                        style={{ width: 20, height: 20, objectFit: "cover", borderRadius: 3 }}
+                      />
+                      <span>{ref.project_scoped ? "★ " : ""}{ref.name.slice(0, 22)}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}

@@ -16,6 +16,28 @@
     "button:has-text('Create')"
   ],
   "upload_selectors": [
+    "input[type='file'][accept*='image']",
+    "input[type='file'][multiple]",
     "input[type='file']"
+  ],
+  "file_input_selectors": [
+    "input[type='file'][accept*='image']",
+    "input[type='file'][multiple]",
+    "input[type='file']"
+  ],
+  "upload_trigger_selectors": [
+    "button[aria-label*='Add media']",
+    "button[aria-label*='Add image']",
+    "button[aria-label*='Upload']",
+    "button[aria-label*='Attach']",
+    "button[aria-label*='Add']:not([disabled])",
+    "button:has-text('Ingredients')",
+    "button:has-text('Add')"
+  ],
+  "upload_submenu_selectors": [
+    "[role='menuitem']:has-text('Upload')",
+    "[role='menuitem']:has-text('Add image')",
+    "button:has-text('Upload image')",
+    "button:has-text('Upload')"
   ]
 }

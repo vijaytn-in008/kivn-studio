@@ -24,7 +24,7 @@ from app.inbox_service import (
     set_active_flow_target,
     set_downloads_watch_config,
 )
-from app.models import AgentLog, AgentTask, Asset, GeneratedClip, InboxItem, Project, Scene
+from app.models import AgentLog, AgentTask, AppSetting, Asset, GeneratedClip, InboxItem, Project, Scene
 
 router = APIRouter(prefix="/api/flow", tags=["flow"])
 
@@ -84,12 +84,15 @@ def _build_full_flow_prompt(
     timing_data: dict[str, Any] | None = None,
     emotion_cues: str = "",
     props_instructions: str = "",
+    packet_scene: dict[str, Any] | None = None,
 ) -> str:
     """Single source of truth for complete copy/paste & Prepare-in-Flow scene prompt.
 
-    When Kokoro Audio-First (`timing.json`) drives timing, ALL spoken dialogue / voice cues
-    are stripped and Flow is instructed to produce silent animation only.
+    Always sanitizes prompts (zero #HEX, zero 2H/6B/HB/4B tokens, zero border words).
+    When Kokoro Audio-First (`timing.json`) drives timing, strips spoken dialogue/voice cues.
     """
+    from app.brain_service import sanitize_ai_visual_prompt
+
     base_visual = (scene.flow_prompt or scene.subject or "").strip()
     if not base_visual:
         return ""
@@ -112,15 +115,60 @@ def _build_full_flow_prompt(
     parts.append(
         f"Duration & Framing: {target_sec:g}s {aspect} clip (Flow setting: {rec_flow if silent_mode else stats['recommended_flow_sec']}s)."
     )
+
+    ps = packet_scene or {}
+    # Cinematic Orbital Camera System block
+    if ps.get("camera_start_angle") or ps.get("camera_movement") or ps.get("camera_end_angle"):
+        from app.brain_service import build_orbital_camera_instruction
+
+        parts.append(
+            "Camera Direction: "
+            + build_orbital_camera_instruction(
+                start_angle=str(ps.get("camera_start_angle") or ps.get("camera_angle") or "side_profile_right"),
+                movement=str(ps.get("camera_movement") or "locked_static"),
+                end_angle=str(ps.get("camera_end_angle") or ps.get("camera_start_angle") or "side_profile_right"),
+                speed=str(ps.get("camera_speed") or "very_slow_steady"),
+            )
+        )
+
+    bio_blocks = [
+        ("Exercise", ps.get("exercise_name")),
+        ("Body Orientation", ps.get("body_orientation")),
+        ("Head & Neck", ps.get("head_and_neck_placement")),
+        ("Arms & Hands", ps.get("arms_and_hands_placement")),
+        ("Legs & Feet", ps.get("legs_and_feet_placement")),
+        ("Glued Contact Points", ps.get("glued_contact_points")),
+        ("Forbidden Movements", ps.get("forbidden_movements")),
+        ("Start -> Motion -> End", ps.get("start_motion_end")),
+        ("Sketch Art Cue", ps.get("sketch_art_cue")),
+    ]
+    for lbl, val in bio_blocks:
+        if val and str(val).strip():
+            parts.append(f"{lbl}: {str(val).strip()}")
+
+    # Optional Secondary Drawing Subject Anti-Ugly Guardrail
+    sec_subj = ps.get("secondary_subject")
+    if isinstance(sec_subj, dict) and str(sec_subj.get("type") or "none").lower() != "none":
+        from app.brain_service import SECONDARY_SUBJECT_ANTI_UGLY_GUARDRAIL
+
+        s_type = str(sec_subj.get("type") or "").replace("_", " ")
+        s_desc = str(sec_subj.get("description") or "").strip()
+        s_place = str(sec_subj.get("placement") or "").strip()
+        parts.append(
+            f"Secondary Visual Element ({s_type}): {s_desc or 'clean comparison diagram'}"
+            + (f" — Placement: {s_place}." if s_place else ".")
+            + f" {SECONDARY_SUBJECT_ANTI_UGLY_GUARDRAIL}"
+        )
+
     lighting_cue = (
         (scene.lighting or "").strip()
-        or "Flat shadowless warm paper studio (#F4F3EE), monochrome pencil sketch lines (#8E908B/#191B18)."
+        or "Flat shadowless warm off-white sketchbook paper, monochrome fine light graphite lines and deep charcoal ink."
     )
     if lighting_cue.lower() not in base_visual.lower():
         parts.append(f"Lighting: {lighting_cue}")
 
     if (emotion_cues or "").strip():
-        parts.append(f"Character Expression & Body Language: {emotion_cues.strip()}")
+        parts.append(f"Character Expression: {emotion_cues.strip()}")
 
     if (props_instructions or "").strip():
         parts.append(f"Scene Props & Grounding: {props_instructions.strip()}")
@@ -143,11 +191,39 @@ def _build_full_flow_prompt(
 
     if (scene.negative_prompt or "").strip():
         parts.append(f"Avoid: {scene.negative_prompt.strip()}")
-    return "\n".join(parts)
+    return sanitize_ai_visual_prompt("\n".join(parts), append_negatives=True)
 
 
 class SubmitSceneIn(BaseModel):
     account_key: str | None = None
+    flow_project_url: str | None = None
+    extra_reference_asset_ids: list[str] = []
+
+
+class FlowProjectUrlIn(BaseModel):
+    flow_project_url: str = ""
+
+
+def _get_flow_project_url(db: Session, project_id: int) -> str:
+    row = db.query(AppSetting).filter_by(key=f"flow_project_url:{project_id}").first()
+    if row and isinstance(row.value, dict):
+        return str(row.value.get("url") or "").strip()
+    return ""
+
+
+def _set_flow_project_url(db: Session, project_id: int, url: str) -> str:
+    cleaned = (url or "").strip()
+    if cleaned and not (cleaned.startswith("https://") or cleaned.startswith("http://")):
+        raise HTTPException(status_code=400, detail="flow_project_url must start with https://")
+    key = f"flow_project_url:{project_id}"
+    row = db.query(AppSetting).filter_by(key=key).first()
+    if not row:
+        row = AppSetting(key=key, value={"url": cleaned}, description=f"Linked Google Flow project URL for project #{project_id}")
+        db.add(row)
+    else:
+        row.value = {"url": cleaned}
+    db.flush()
+    return cleaned
 
 
 class SceneTimingEditIn(BaseModel):
@@ -251,7 +327,18 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
         _em_i = str((_msc or {}).get("emotion_intensity") or "moderate").strip()
         _prop_keys = list((_msc or {}).get("props_in_scene") or [])
         _brain = get_or_seed_channel_brain(db, project.channel_id)
-        _em_cues = format_emotion_flow_cues(_brain, _em_k, _em_i) if _em_k else ""
+        _em_cues = (
+            format_emotion_flow_cues(
+                _brain,
+                _em_k,
+                _em_i,
+                layout_ref=str((_msc or {}).get("character_layout_ref") or ""),
+                exercise_name=str((_msc or {}).get("exercise_name") or ""),
+                scene_text=f"{sc.flow_prompt or ''} {sc.subject or ''} {sc.camera_angle or ''}",
+            )
+            if _em_k
+            else ""
+        )
         _prop_instr = format_props_flow_instructions(_brain, _prop_keys, is_calkith=_is_cal) if _pkt else ""
         stats = _estimate_speech_stats(sc)
         full_prompt = _build_full_flow_prompt(
@@ -260,6 +347,7 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
             timing_data=timing_data,
             emotion_cues=_em_cues,
             props_instructions=_prop_instr,
+            packet_scene=_msc,
         )
         items.append(
             {
@@ -297,9 +385,35 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
     )
     active_target = get_active_flow_target(db)
     dl_cfg = get_downloads_watch_config(db)
+    flow_project_url = _get_flow_project_url(db, project.id)
+    available_references = []
+    for a in sorted(
+        all_assets,
+        key=lambda x: (0 if x.project_id == project.id else 1, x.asset_type or "", x.name or ""),
+    ):
+        if a.approval_status != "APPROVED" or not a.file_path:
+            continue
+        if Path(a.file_path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+            continue
+        abs_p = (settings.data_dir / a.file_path).resolve()
+        if not abs_p.exists():
+            continue
+        available_references.append(
+            {
+                "asset_id": a.id,
+                "asset_uid": a.asset_uid,
+                "name": a.name,
+                "asset_type": a.asset_type,
+                "project_scoped": a.project_id == project.id,
+                "file_path": a.file_path,
+                "absolute_path": str(abs_p),
+            }
+        )
     return {
         "project_id": project.id,
         "project_stage": project.stage,
+        "flow_project_url": flow_project_url,
+        "available_references": available_references,
         "total_scenes": len(items),
         "verified_scenes": verified_scenes,
         "all_verified": len(items) > 0 and verified_scenes == len(items),
@@ -382,7 +496,18 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
     em_key = str((matched_sc or {}).get("emotion_state") or "").strip()
     em_int = str((matched_sc or {}).get("emotion_intensity") or "moderate").strip()
     prop_keys = list((matched_sc or {}).get("props_in_scene") or [])
-    em_cues = format_emotion_flow_cues(brain, em_key, em_int) if (brain and em_key) else ""
+    em_cues = (
+        format_emotion_flow_cues(
+            brain,
+            em_key,
+            em_int,
+            layout_ref=str((matched_sc or {}).get("character_layout_ref") or ""),
+            exercise_name=str((matched_sc or {}).get("exercise_name") or ""),
+            scene_text=f"{scene.flow_prompt or ''} {scene.subject or ''} {scene.camera_angle or ''}",
+        )
+        if (brain and em_key)
+        else ""
+    )
     prop_instr = format_props_flow_instructions(brain, prop_keys, is_calkith=is_cal) if (brain and pkt) else ""
 
     prompt_text = _build_full_flow_prompt(
@@ -391,6 +516,7 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
         timing_data=timing_data,
         emotion_cues=em_cues,
         props_instructions=prop_instr,
+        packet_scene=matched_sc,
     )
     if not prompt_text:
         raise HTTPException(status_code=400, detail="Scene has no Flow prompt yet. Complete Visual Direction first.")
@@ -398,10 +524,12 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
     # Track this scene as the active Playwright & Downloads capture target
     set_active_flow_target(db, scene.project_id, scene.id)
 
-    # Hard MAX-3 Flow Reference Priority:
-    # 1. Character pose layout
-    # 2. Primary prop reference image
-    # 3. Emotion reference portrait (or secondary layout/character)
+    # Hard MAX-3 Flow Reference Priority with Dual-Layout Auto-Pairing for orbital arcs:
+    # 1. Start layout (character pose at camera_start_angle)
+    # 2. End layout (when camera_end_angle maps to a different approved slot) OR primary prop ref
+    # 3. Remaining prop or Emotion reference portrait
+    from app.brain_service import map_angle_to_layout_slot
+
     ref_paths: list[str] = []
     char_refs: list[str] = []
     if scene.reference_asset_ids and project:
@@ -414,24 +542,52 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
             candidate = (settings.data_dir / a.file_path).resolve()
             if candidate.exists() and candidate.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
                 char_refs.append(str(candidate))
-    elif project:
+    if not char_refs and project:
+        start_angle_hint = str((matched_sc or {}).get("camera_start_angle") or "")
+        end_angle_hint = str((matched_sc or {}).get("camera_end_angle") or "")
         layout_hint = str((matched_sc or {}).get("character_layout_ref") or "")
-        refs = resolve_matched_sketch_layout_refs(db, project.channel_id, layout_hint or scene.camera_angle or "")
-        if refs:
-            char_refs.append(refs[0]["abs_path"])
+        start_slot = map_angle_to_layout_slot(start_angle_hint) if start_angle_hint else (layout_hint or scene.camera_angle or "")
+        refs_start = resolve_matched_sketch_layout_refs(db, project.channel_id, start_slot)
+        if refs_start:
+            char_refs.append(refs_start[0]["abs_path"])
+        if end_angle_hint and start_angle_hint:
+            end_slot = map_angle_to_layout_slot(end_angle_hint)
+            if end_slot != start_slot:
+                refs_end = resolve_matched_sketch_layout_refs(db, project.channel_id, end_slot)
+                if refs_end and refs_end[0]["abs_path"] not in char_refs:
+                    char_refs.append(refs_end[0]["abs_path"])
 
-    if char_refs:
-        ref_paths.append(char_refs[0])
-    if project and prop_keys:
+    # Any extra references explicitly chosen by user for Prompt #2+ go right up front (deduplicated)
+    if project and payload.extra_reference_asset_ids:
+        extra_assets = db.query(Asset).filter(
+            Asset.channel_id == project.channel_id,
+            Asset.asset_uid.in_(payload.extra_reference_asset_ids),
+        ).all()
+        extra_by_uid = {a.asset_uid: a for a in extra_assets}
+        for uid in payload.extra_reference_asset_ids:
+            ea = extra_by_uid.get(uid)
+            if not ea or not ea.file_path:
+                continue
+            cand = (settings.data_dir / ea.file_path).resolve()
+            if cand.exists() and cand.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} and str(cand) not in ref_paths:
+                ref_paths.append(str(cand))
+
+    if char_refs and len(ref_paths) < 3:
+        for cr in char_refs:
+            if cr not in ref_paths and len(ref_paths) < 3:
+                ref_paths.append(cr)
+                if len(ref_paths) >= 2:
+                    break
+    if project and prop_keys and len(ref_paths) < 3:
         for pr in resolve_prop_ref_paths(db, project.channel_id, prop_keys):
             if pr not in ref_paths and len(ref_paths) < 3:
                 ref_paths.append(pr)
-                break  # primary prop ref takes slot #2
+                break  # primary prop ref
     if project and em_key and len(ref_paths) < 3:
         em_ref = resolve_emotion_ref_path(db, project.channel_id, em_key)
         if em_ref and em_ref not in ref_paths:
             ref_paths.append(em_ref)
-    for extra_ref in char_refs[1:]:
+    for extra_ref in char_refs:
         if extra_ref not in ref_paths and len(ref_paths) < 3:
             ref_paths.append(extra_ref)
     ref_paths = ref_paths[:3]
@@ -444,17 +600,24 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
         video_route = normalize_ai_routing(brain.ai_routing).get("video", {})
         routed_account_key = str(video_route.get("primary_account") or "").strip() or None
 
+    saved_flow_url = (payload.flow_project_url or "").strip() or _get_flow_project_url(db, scene.project_id) or None
+
     try:
         res = submit_scene_prompt(
             prompt_text=prompt_text,
-            reference_files=ref_paths,
             reference_image_paths=ref_paths,
             account_key=routed_account_key,
+            flow_project_url=saved_flow_url,
+            reuse_open_project=True,
         )
     except AccountAccessDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # Remember the specific Flow project URL automatically so Scene 2+ opens the exact same project!
+    if res.external_url and "/project/" in res.external_url.lower():
+        _set_flow_project_url(db, scene.project_id, res.external_url)
 
     scene.status = "FLOW_PREPARED" if res.pause_reason == "READY_TO_GENERATE" else scene.status
     db.add(
@@ -515,6 +678,99 @@ def update_scene_line_and_duration(scene_id: int, payload: SceneTimingEditIn, db
         "narration_segment": scene.narration_segment,
         "full_prompt": _build_full_flow_prompt(scene, video_format=project.format if project else "short"),
         **_estimate_speech_stats(scene),
+    }
+
+
+@router.post("/scenes/{scene_id}/generate-start-frame")
+def generate_scene_start_frame(scene_id: int, db: Session = Depends(get_db)):
+    """Optional ChatGPT Images (0 cr) start-frame generator to verify tricky poses before Google Flow."""
+    from app.adapters.image_gen.adapter import prepare_image_engine_in_browser
+    from app.brain_service import (
+        format_emotion_flow_cues,
+        format_props_flow_instructions,
+        get_or_seed_channel_brain,
+        normalize_ai_routing,
+        sanitize_ai_visual_prompt,
+    )
+    from app.models import ProductionPacket
+    from app.packet_service import resolve_matched_sketch_layout_refs
+
+    scene = db.query(Scene).filter_by(id=scene_id).first()
+    if not scene:
+        raise HTTPException(status_code=404, detail="Scene not found.")
+    project = db.query(Project).filter_by(id=scene.project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    brain = get_or_seed_channel_brain(db, project.channel_id)
+    pkt = db.query(ProductionPacket).filter_by(project_id=project.id).first()
+    matched_sc = (
+        next((s for s in (pkt.scenes_json or []) if int(s.get("scene_number") or 0) == scene.scene_number), None)
+        if pkt
+        else None
+    )
+    ch_obj = db.query(Channel).filter_by(id=project.channel_id).first()
+    is_cal = bool(ch_obj and "calkith" in (ch_obj.name or "").lower())
+    em_key = str((matched_sc or {}).get("emotion_state") or "").strip()
+    em_int = str((matched_sc or {}).get("emotion_intensity") or "moderate").strip()
+    prop_keys = list((matched_sc or {}).get("props_in_scene") or [])
+    em_cues = format_emotion_flow_cues(
+        brain,
+        em_key,
+        em_int,
+        layout_ref=str((matched_sc or {}).get("character_layout_ref") or ""),
+        exercise_name=str((matched_sc or {}).get("exercise_name") or ""),
+        scene_text=f"{scene.flow_prompt or ''} {scene.subject or ''}",
+    ) if em_key else ""
+    prop_instr = format_props_flow_instructions(brain, prop_keys, is_calkith=is_cal) if pkt else ""
+
+    raw_prompt = (
+        "Create ONE static vertical 9:16 keyframe start image (no motion blur, no text) for Google Flow video anchoring.\n"
+        + _build_full_flow_prompt(
+            scene,
+            video_format=project.format,
+            emotion_cues=em_cues,
+            props_instructions=prop_instr,
+            packet_scene=matched_sc,
+        )
+    )
+    clean_prompt = sanitize_ai_visual_prompt(raw_prompt, append_negatives=True)
+    layout_hint = str((matched_sc or {}).get("character_layout_ref") or scene.camera_angle or "")
+    ref_paths = [
+        r["abs_path"]
+        for r in resolve_matched_sketch_layout_refs(db, project.channel_id, layout_hint)[:1]
+        if r.get("abs_path") and Path(r["abs_path"]).exists()
+    ]
+    thumb_route = normalize_ai_routing(brain.ai_routing).get("thumbnail", {})
+    acct_key = str(thumb_route.get("primary_account") or "").strip() or None
+    try:
+        res = prepare_image_engine_in_browser(
+            engine_key="chatgpt_image",
+            prompt_text=clean_prompt,
+            account_key=acct_key,
+            reference_image_paths=ref_paths or None,
+            auto_send=True,
+        )
+    except AccountAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    db.add(
+        AgentLog(
+            project_id=project.id,
+            level="INFO",
+            adapter="start_frame_chatgpt",
+            message=f"Scene {scene.scene_number} start frame sent to ChatGPT Images (0 cr).",
+        )
+    )
+    db.commit()
+    return {
+        "status": res.status,
+        "pause_reason": res.pause_reason,
+        "message": res.message,
+        "prompt": clean_prompt,
+        "attached_refs": ref_paths,
+        "screenshot_path": res.screenshot_path,
     }
 
 
@@ -810,6 +1066,15 @@ def retag_project_inbox_item(item_id: int, payload: RetagInboxIn, db: Session = 
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.put("/projects/{project_id}/flow-url")
+def save_project_flow_url(project_id: int, payload: FlowProjectUrlIn, db: Session = Depends(get_db)):
+    if not db.query(Project).filter_by(id=project_id).first():
+        raise HTTPException(status_code=404, detail="Project not found.")
+    saved = _set_flow_project_url(db, project_id, payload.flow_project_url)
+    db.commit()
+    return {"project_id": project_id, "flow_project_url": saved}
 
 
 @router.get("/downloads-config")

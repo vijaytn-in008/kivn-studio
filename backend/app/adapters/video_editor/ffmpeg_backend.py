@@ -328,6 +328,7 @@ class FFmpegVideoEditor(BaseVideoEditor):
             extra_inputs = 1
             vo_idx = None
             mus_idx = None
+            stinger_idx = None
             logo_idx = None
             hud_idx = None
             concat_info = _probe(concat_out) or {}
@@ -345,6 +346,11 @@ class FFmpegVideoEditor(BaseVideoEditor):
             if req.music_path and req.music_path.exists():
                 final_cmd += ["-stream_loop", "-1", "-i", str(req.music_path)]
                 mus_idx = extra_inputs
+                extra_inputs += 1
+
+            if req.elevation_stinger_path and req.elevation_stinger_path.exists():
+                final_cmd += ["-i", str(req.elevation_stinger_path)]
+                stinger_idx = extra_inputs
                 extra_inputs += 1
 
             if req.logo_path and req.logo_path.exists():
@@ -449,36 +455,49 @@ class FFmpegVideoEditor(BaseVideoEditor):
                     filter_parts.append(mix_chain)
                 audio_map = "[aout]"
             elif vo_idx is not None and mus_idx is not None:
-                # Dynamic Music Envelope (SWELL / REDUCE / MUTE_DROP / DROP_SILENT) + sidechaincompress + fade-in/out + -14 LUFS
+                # Dynamic Music Envelope (SUDDEN_HIT / SUBTLE_BED / MUTE_DROP / ELEVATE_SWELL) + sidechaincompress + fade-in/out + -14 LUFS
                 filter_parts.append(f"[{vo_idx}:a:0]volume={req.voiceover_volume:.2f}[voraw]")
                 fade_in_d = max(0.0, float(getattr(req, "music_fade_in_sec", 0.25) or 0.0))
-                fade_d = max(0.2, float(req.music_fade_out_sec or 1.5))
+                fade_d = max(0.2, float(req.music_fade_out_sec or 1.2))
                 fade_st = max(0.0, round(concat_dur - fade_d, 2)) if concat_dur > fade_d else 0.0
-                mus_chain = f"[{mus_idx}:a:0]volume=-18dB,volume={max(0.2, float(req.music_volume) / 0.14):.2f}"
+                mus_chain = f"[{mus_idx}:a:0]volume=-20dB,volume={max(0.2, float(req.music_volume) / 0.14):.2f}"
                 if concat_dur > 0:
                     mus_chain += f",atrim=duration={concat_dur:.2f}"
                     if fade_in_d > 0.05:
                         mus_chain += f",afade=t=in:st=0:d={fade_in_d:.2f}"
                     mus_chain += f",afade=t=out:st={fade_st:.2f}:d={fade_d:.2f}"
-                # Per-scene dynamic volume keyframes for SWELL / REDUCE / MUTE_DROP / DROP_SILENT
+                # Per-scene dynamic volume keyframes for SUDDEN_HIT / ELEVATE_SWELL / SUBTLE_BED / MUTE_DROP
                 for env_seg in (getattr(req, "music_envelope_segments", None) or []):
                     es = max(0.0, float(env_seg.get("start_sec") or 0.0))
                     ee = max(es + 0.05, float(env_seg.get("end_sec") or (es + 1.0)))
                     mode = str(env_seg.get("mode") or "REDUCE").upper()
-                    if mode == "SWELL":
-                        mus_chain += f",volume=2.2:enable='between(t,{es:.2f},{ee:.2f})'"
-                    elif mode in ("MUTE_DROP", "DROP_SILENT"):
-                        drop_len = float(env_seg.get("mute_drop_sec") or 0.4)
+                    cue = str(env_seg.get("music_cue") or "").upper()
+                    if mode == "SWELL" or cue in ("SUDDEN_HIT", "ELEVATE_SWELL"):
+                        # Lift -20 dB bed up to ~-10.5 dB punch (+9.5 dB ~= 2.98x linear)
+                        mus_chain += f",volume=2.98:enable='between(t,{es:.2f},{ee:.2f})'"
+                    elif mode in ("MUTE_DROP", "DROP_SILENT") or cue == "MUTE_DROP":
+                        # Dip cleanly to -30 dB (0.35s dramatic reset before corrected rep)
+                        drop_len = float(env_seg.get("mute_drop_sec") or 0.35)
                         de = min(ee, es + max(0.15, drop_len))
-                        mus_chain += f",volume=0.05:enable='between(t,{es:.2f},{de:.2f})'"
+                        mus_chain += f",volume=0.31:enable='between(t,{es:.2f},{de:.2f})'"
                 if req.use_sidechain_ducking:
                     filter_parts.append("[voraw]asplit=2[vo_sc][vo_mix]")
                     filter_parts.append(f"{mus_chain}[mubed]")
                     filter_parts.append("[mubed][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=30:release=300:makeup=1[muduck]")
-                    mix_tail = "[vo_mix][muduck]amix=inputs=2:duration=first:normalize=0:dropout_transition=0"
+                    if stinger_idx is not None:
+                        st_delay = max(0, int(round(float(req.elevation_stinger_start_sec or 0.0) * 1000)))
+                        filter_parts.append(f"[{stinger_idx}:a:0]volume=-11dB,adelay={st_delay}|{st_delay}[stng]")
+                        mix_tail = "[vo_mix][muduck][stng]amix=inputs=3:duration=first:normalize=0:dropout_transition=0"
+                    else:
+                        mix_tail = "[vo_mix][muduck]amix=inputs=2:duration=first:normalize=0:dropout_transition=0"
                 else:
                     filter_parts.append(f"{mus_chain}[muduck]")
-                    mix_tail = "[voraw][muduck]amix=inputs=2:duration=first:normalize=0:dropout_transition=2"
+                    if stinger_idx is not None:
+                        st_delay = max(0, int(round(float(req.elevation_stinger_start_sec or 0.0) * 1000)))
+                        filter_parts.append(f"[{stinger_idx}:a:0]volume=-11dB,adelay={st_delay}|{st_delay}[stng]")
+                        mix_tail = "[voraw][muduck][stng]amix=inputs=3:duration=first:normalize=0:dropout_transition=2"
+                    else:
+                        mix_tail = "[voraw][muduck]amix=inputs=2:duration=first:normalize=0:dropout_transition=2"
                 if req.normalize_audio:
                     mix_tail += ",loudnorm=I=-14:TP=-1.5:LRA=11"
                 filter_parts.append(f"{mix_tail},apad[aout]")
