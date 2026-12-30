@@ -181,7 +181,7 @@ def test_kokoro_audio_first_preprocessing_caching_speed_fit_and_silent_flow(phas
     # Flow queue strips ALL speech cues when timing.json exists
     fq = client.get(f"/api/flow/projects/{proj.id}/queue").json()
     p_s1 = fq["scenes"][0]["full_prompt"]
-    assert "completely silent animation, no speech, no lip movement" in p_s1
+    assert "silent animation, closed mouth, zero speech, no music." in p_s1.lower()
     assert "Spoken dialogue:" not in p_s1
 
     # >12% overshoot pauses cleanly and flags exact scene

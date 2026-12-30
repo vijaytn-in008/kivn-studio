@@ -392,12 +392,15 @@ def test_orbital_camera_guards_universal_claude_prompts_dual_refs_and_secondary_
     assert any("side_profile.png" in r for r in sent_refs)
 
     sent_prompt = captured[0]["prompt_text"]
-    assert "Cinematic stabilized gimbal camera starts at front right 45" in sent_prompt
-    assert "settling cleanly at side profile right" in sent_prompt
-    assert "NEVER draw an ugly, distorted, creepy, or deformed second face" in sent_prompt
+    assert "Smooth steady camera orbit right 45 from front right 45 to side profile right" in sent_prompt
+    assert "while the subject stays anchored in place." in sent_prompt
+    assert "Clean minimalist ghosted pose comparison:" in sent_prompt
+    assert "gimbal" not in sent_prompt.lower()
+    assert "whip pans" not in sent_prompt.lower()
+    assert "creepy" not in sent_prompt.lower()
     assert "#F4F3EE" not in sent_prompt
     assert not re.search(r"\b(2H|6B|HB|4B)\b", sent_prompt)
-    assert "no margin labels" in sent_prompt.lower()
+    assert "clean blank margins" in sent_prompt.lower()
 
 
 def test_run_chained_gemini_then_chatgpt_autofeeds_validator_and_stays_review_only(env, monkeypatch):

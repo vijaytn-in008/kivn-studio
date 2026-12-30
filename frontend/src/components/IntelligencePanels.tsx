@@ -110,14 +110,19 @@ export function ResearchPanel({
         onNotice={onNotice}
       />
 
-      <ChannelResearchRunner
-        channelId={channelId}
-        projectId={projectId ? Number(projectId) : null}
-        title="Quick Research: Viral + Competitors, Viral Only, Channel Brain & Custom Prompt"
-        subtitle="Pick a research mode and run straight in Gemini, ChatGPT, or Claude with Channel Brain standards & approved assets attached."
-        onAfterSave={onRefresh}
-        onNotice={onNotice}
-      />
+      <details className="session-card" style={{ padding: "10px 14px" }}>
+        <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 600, color: "var(--silver)" }}>
+          Legacy / Manual Research Tools (Quick Runner &amp; Manual Research Briefs)
+        </summary>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
+          <ChannelResearchRunner
+            channelId={channelId}
+            projectId={projectId ? Number(projectId) : null}
+            title="Quick Research: Viral + Competitors, Viral Only, Channel Brain & Custom Prompt"
+            subtitle="Pick a research mode and run straight in Gemini, ChatGPT, or Claude with Channel Brain standards & approved assets attached."
+            onAfterSave={onRefresh}
+            onNotice={onNotice}
+          />
 
       <div className="card">
         <div className="card-header">
@@ -153,6 +158,8 @@ export function ResearchPanel({
           <Plus size={14} /> Save Research Brief
         </button>
       </div>
+        </div>
+      </details>
 
       <div className="card">
         <div className="card-header"><h3>Saved Research Records ({research.length})</h3></div>

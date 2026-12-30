@@ -233,7 +233,11 @@ def validate_packet_payload(
     audio_prof = normalize_audio_profile(brain.audio_profile_json, fallback_voice_kit=brain.voice_kit)
     pacing_modes_cfg = dict(audio_prof.get("pacing_modes") or {})
     base_speed = float(audio_prof.get("base_speed") or 0.98)
+    from app.brain_service import FLOW_MODEL_PRICING, estimate_flow_scene_credits
+
     budget = {**DEFAULT_PRODUCTION_BUDGET, **(brain.production_budget or {})}
+    flow_model = str(budget.get("flow_model") or "veo_3_1_lite").strip().lower()
+    flow_model_spec = FLOW_MODEL_PRICING.get(flow_model, FLOW_MODEL_PRICING["veo_3_1_lite"])
     default_dur = int(
         budget.get("default_long_duration_sec", 420)
         if video_format == "long"
@@ -392,10 +396,12 @@ def validate_packet_payload(
             or ("slightly_elevated" if ("diagonal" in cam_angle or "overhead" in cam_angle) else "eye_level")
         ).strip()
         environment = str(
-            sc_raw.get("environment")
+            sc_raw.get("scene_environment")
+            or sc_raw.get("environment")
             or bible.get("environment_anchor")
-            or "Clean minimalist studio floor (#F4F3EE paper space)"
+            or "Clean minimalist warm paper studio floor line"
         ).strip()
+        scene_environment = environment
         content_focus = str(
             sc_raw.get("content_focus") or concept.get("teaching_point") or f"Scene {scene_num} cue"
         ).strip()
@@ -530,7 +536,11 @@ def validate_packet_payload(
             )
 
         if source_type == "google_flow":
-            scene_credits = int(sc_raw.get("estimated_credits") or credits_per_clip)
+            if flow_model_spec.get("mode") == "per_sec":
+                # Recompute exact per-second Omni 1.2 pricing truthfully from target_duration_sec
+                scene_credits = estimate_flow_scene_credits(target_sec, budget)
+            else:
+                scene_credits = int(sc_raw.get("estimated_credits") or credits_per_clip)
             flow_count += 1
         else:
             scene_credits = 0
@@ -549,6 +559,7 @@ def validate_packet_payload(
             "secondary_subject": secondary_subject,
             "elevation": elevation,
             "environment": environment,
+            "scene_environment": scene_environment,
             "subject_action": subject_action,
             "hook_placement": hook_placement,
             "content_focus": content_focus,
@@ -697,6 +708,9 @@ def validate_packet_payload(
         "max_flow_credits": max_flow_credits,
         "over_budget": total_flow_credits > max_flow_credits,
         "credits_per_flow_clip": credits_per_clip,
+        "flow_model": flow_model,
+        "flow_model_label": flow_model_spec["label"],
+        "flow_billing_mode": flow_model_spec["mode"],
         "thumbnail_engine": thumbnail_engine,
     }
     timing_validation = {
@@ -710,6 +724,42 @@ def validate_packet_payload(
         "scenes": timing_items,
     }
 
+    # Top-level Music Direction (reuse_library vs generate_custom for Google Flow Music)
+    raw_md = raw.get("music_direction") if isinstance(raw.get("music_direction"), dict) else {}
+    md_strategy = str(raw_md.get("strategy") or "reuse_library").strip().lower()
+    if md_strategy not in ("reuse_library", "generate_custom"):
+        md_strategy = "reuse_library"
+    valid_presets = (
+        "hook_to_payoff_arc",
+        "subtle_focus_bed",
+        "sudden_elevation_swell",
+        "calkith_hook_fix_bed",
+        "calkith_mobility_flow",
+        "calkith_motivation_drive",
+        "calkith_hook_impact_stinger",
+        "calkith_breakthrough_swell",
+    )
+    md_preset = str(raw_md.get("recommended_library_preset") or "calkith_hook_fix_bed").strip().lower()
+    if md_preset not in valid_presets:
+        md_preset = "calkith_hook_fix_bed"
+    md_custom_prompt = str(raw_md.get("custom_flow_music_prompt") or "").strip()
+    if not md_custom_prompt:
+        md_custom_prompt = (
+            f"Zero-vocal minimalist instrumental track (~{resolved_target_total_sec}s, 106 BPM). "
+            "Sharp percussive hit at 0–2s to stop scrollers, clean drop into subtle muted low-volume bass and soft snap bed "
+            "during form cues, brief 0.5s silence drop before the corrected rep, crisp 1s riser into a bright confident "
+            "rhythmic swell for the final payoff. Strictly instrumental, no vocals, no speech."
+        )
+    if md_strategy == "generate_custom" and not str(raw_md.get("custom_flow_music_prompt") or "").strip():
+        warnings.append("`music_direction.strategy` is 'generate_custom' but no custom prompt was provided — generated a ready-to-paste default.")
+    md_notes = str(raw_md.get("elevation_timestamp_notes") or "").strip()
+    music_direction = {
+        "strategy": md_strategy,
+        "recommended_library_preset": md_preset,
+        "custom_flow_music_prompt": md_custom_prompt,
+        "elevation_timestamp_notes": md_notes or "0–2s hook hit • middle subtle bed • brief mute drop before fix • final payoff swell",
+    }
+
     return {
         "valid": len(errors) == 0,
         "errors": errors,
@@ -719,6 +769,7 @@ def validate_packet_payload(
         "scenes": normalized_scenes,
         "thumbnail_prompt": thumb_prompt,
         "seo": seo_json,
+        "music_direction": music_direction,
         "credit_summary": credit_summary,
         "timing_validation": timing_validation,
     }
@@ -801,58 +852,83 @@ def build_packet_generation_prompt(db: Session, project_id: int) -> dict[str, An
     ref_summary = ", ".join(f"{a.get('name')} ({a.get('asset_type')})" for a in approved_imgs[:6]) or "Use pre-default channel character/environment locks"
     channel_name = channel.name if channel else "Channel"
 
-    prompt = f"""Create ONE complete, strictly validated Production Packet JSON for **{channel_name}** ({project.format}, EXACT target runtime: **{target_total_sec} seconds total**).
+    from app.brain_service import FLOW_MODEL_PRICING, sanitize_ai_visual_prompt
 
-### Channel Standards (Keep Chain Intact)
-- **Channel Name & Format:** {channel_name} ({project.format})
-- **Total Target Video Length:** **{target_total_sec} seconds** — the sum of every scene's `target_duration_sec` MUST equal ~**{target_total_sec}s** (±2s) so video generation & narration hit the exact configured runtime.
+    flow_model_key = str(budget.get("flow_model") or "veo_3_1_lite").strip().lower()
+    flow_model_info = FLOW_MODEL_PRICING.get(flow_model_key, FLOW_MODEL_PRICING["veo_3_1_lite"])
+    if flow_model_info["mode"] == "per_sec":
+        budget_formula_line = (
+            f"**Active Flow Model:** `{flow_model_info['label']}` (`4s={4*flow_model_info['credits_per_sec']} cr`, "
+            f"`5s={5*flow_model_info['credits_per_sec']} cr`, `6s={6*flow_model_info['credits_per_sec']} cr`, "
+            f"`8s={8*flow_model_info['credits_per_sec']} cr`; **NEVER exceed 10s** or rate doubles!). "
+            f"**HIGH-QUALITY HYBRID RULE:** Use 2–3 tight `4s–6s` `google_flow` motion clips ONLY where body movement matters, "
+            f"and use `0`-credit `still_diagram_card` (or ChatGPT monochrome still keyframes) for `X vs ✓` comparisons, hold checks, and CTA cards "
+            f"so total stays <= **{budget.get('max_flow_credits', 48)} credits**."
+        )
+    else:
+        budget_formula_line = (
+            f"**Active Flow Model:** `{flow_model_info['label']}` (each `google_flow` clip = {budget.get('credits_per_flow_clip', 10)} credits; "
+            f"`local_meme_or_stock` or `still_diagram_card` = 0 credits). Keep total Flow credits <= **{budget.get('max_flow_credits', 48)}**."
+        )
+
+    safe_char_lock = sanitize_ai_visual_prompt(str(char0.get("identity_lock") or ""), append_negatives=False)
+    safe_env_anchor = sanitize_ai_visual_prompt(
+        str(vkit.get("environment_anchor") or (vkit.get("environments") or ["Minimalist warm paper studio floor line"])[0]),
+        append_negatives=False,
+    )
+
+    prompt = f"""You are the **MAIN DIRECTOR** for **{channel_name}** ({project.format}, EXACT target runtime: **{target_total_sec} seconds total**).
+Direct every scene below with crisp, authoritative cinematic, biomechanical, emotional, environmental, and audio/music precision — strictly inside the active Channel Brain rules.
+
+### 1. Channel Standards, Brain Identity & Budget Guardrails
+- **Channel Name & Format:** {channel_name} ({project.format}) | **Target Runtime:** **{target_total_sec}s total** (sum of `target_duration_sec` MUST equal ~{target_total_sec}s ±2s).
 - **Audience & Promise:** {bible.get('audience', '')} | {bible.get('promise', '')}
-- **Content Pillars & Strategy:** {', '.join(bible.get('content_pillars') or []) or 'Actionable movement fixes with clear form contrast'}
-- **Tone & Voice Delivery:** {bible.get('tone', '')} | {bible.get('delivery_style', '')} | {audio_prof.get('accent_cadence_note', '')}
-- **Pre-Default Environment Anchor:** {vkit.get('environment_anchor') or (vkit.get('environments') or ['Clean minimalist flat studio floor'])[0]}
-- **Pre-Default Modest Character Lock (ZERO COLOR ACCENTS):** `{char0.get('identity_lock', '')}`
-- **Pre-Default / Attached Visual Kit Assets:** {ref_summary}
-{('- **Saved Researched Patterns Inside Channel Brain:** ' + saved_research + chr(10)) if saved_research else ''}- **Never Does:** {'; '.join(bible.get('never_does') or [])}
-- **Voice Timing (Kokoro {audio_prof.get('voice_id', voice.get('voice_id', 'am_onyx'))} @ {audio_prof.get('base_speed', 0.98)}x):** Fit every `narration_line` to `target_duration_sec` using scene `pacing_mode` (`ELEVATE` ~2.55 w/s hook, `NORMAL` ~2.4 w/s, `SLOW_TEACH` ~2.15 w/s form cues) + 0.35s breath buffer.
-- **4–6 Scene / <= {budget.get('max_flow_credits', 48)} Flow Credit Budget:** Produce {budget.get('min_scenes', 4)}–{budget.get('max_scenes', 6)} scenes total. Each `google_flow` scene = {budget.get('credits_per_flow_clip', 10)} credits; `local_meme_or_stock` or `still_diagram_card` = 0 credits. Keep total Flow credits <= {budget.get('max_flow_credits', 48)}. Thumbnail engine: `{budget.get('thumbnail_engine', 'chatgpt')}` (0 Flow credits).
-- **Music Cue & Voice Tone Pairing (REQUIRED on every scene):**
-  - `music_cue`: `SUDDEN_HIT` | `SUBTLE_BED` | `MUTE_DROP` | `ELEVATE_SWELL`
-  - `voice_tone`: `HOOK_PUNCH` (1.04x) | `EMPATHETIC_MISTAKE` (0.97x) | `SLOW_TEACH` (0.91x) | `BREAKTHROUGH_LIFT` (1.02x) | `WARM_CLOSE` (0.99x)
-- **Strict Plain-English Exercise & Body Placement Schema (REQUIRED on every exercise scene; ban vague clinical words like supine/prone alone):**
-  - `exercise_name` (e.g., "Floor Glute Bridge"), `body_orientation` (camera angle + head-to-feet direction + blank margins), `head_and_neck_placement`, `arms_and_hands_placement`, `legs_and_feet_placement`, `glued_contact_points`, `forbidden_movements` (e.g., "NO sit-up crunch, NO propping on hands"), `start_motion_end`, and `sketch_art_cue` (ONE clean monochrome graphite visual teaching cue per scene).
-- **Thumbnail Top Margin Rule:** Leave a 15% clear top margin in `thumbnail_prompt` so headline lettering never clips.
-- **Allowed `character_layout_ref`:** {', '.join(VALID_LAYOUT_SLOTS)}
-- **Cinematic 3D Orbital Camera System (ALL 4 fields REQUIRED on every scene — ANY direction up to 90°!):**
-  - `camera_start_angle` & `camera_end_angle`: `front_center` | `front_left_45` | `front_right_45` | `side_profile_left` | `side_profile_right` | `back_left_45` | `back_right_45` | `back_view` | `low_angle_up` | `high_angle_down` | `overhead_top_down` | `ground_floor_level` | `tight_joint_closeup` | `split_comparison`
-  - `camera_movement`: `locked_static` | `slow_push_in` | `smooth_pull_back` | `smooth_orbit_left_45` | `smooth_orbit_right_45` | `smooth_orbit_left_90` | `smooth_orbit_right_90` | `smooth_arc_top_to_down_45` | `smooth_arc_top_to_down_90` | `smooth_arc_bottom_to_top_45` | `smooth_arc_bottom_to_top_90` | `smooth_diagonal_orbit_up_right` | `smooth_diagonal_orbit_up_left` | `smooth_diagonal_orbit_down_right` | `smooth_diagonal_orbit_down_left` | `gentle_vertical_pan` | `crane_up` | `crane_down` | `subtle_horizontal_track`
-  - `camera_speed`: `very_slow_steady` | `smooth_cinematic`
-  - Choose ANY smooth direction (left↔right, top→down, bottom→top, diagonal 3D, crane up/down) up to 90° per clip so viewers see two planes of biomechanics mid-rep, and `locked_static` or `slow_push_in` on precision alignment checks.
-- **Optional Clean Secondary Drawing Subject (`secondary_subject`):**
-  - `type`: `none` | `ghosted_pose_comparison` | `minimal_anatomy_diagram` | `clean_sketch_figure` | `progression_inset`, with `description` and `placement` (clean fine-graphite drawing, zero distorted faces/limbs).
-- **Allowed `camera_angle`:** {', '.join(angles_list)}
-- **Allowed `active_muscles_11_group` (exact keys):** {', '.join(muscles_list)}
-{(f'- **Allowed `emotion_state` (REQUIRED on every scene):** {", ".join(emotion_keys)} — pick the emotion that fits each scene arc (e.g., frustration/tired on mistakes, surprised/relaxed_relief on the fix, little_happy/high_dopamine on the payoff) plus `emotion_intensity` (`subtle` | `moderate` | `intense`).' + chr(10)) if emotion_keys else ''}{(props_block + chr(10)) if props_block else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{validated_research_block}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
+- **Content Pillars:** {', '.join(bible.get('content_pillars') or []) or 'Actionable movement fixes with clear form contrast'}
+- **Tone & Cadence:** {bible.get('tone', '')} | {bible.get('delivery_style', '')} | {audio_prof.get('accent_cadence_note', '')}
+- **Environment Anchor:** {safe_env_anchor}
+- **Character Identity Lock (ZERO color accents, plain English only):** {safe_char_lock}
+- **Approved Visual Kit Refs Attached:** {ref_summary}
+{('- **Active Researched Patterns:** ' + saved_research + chr(10)) if saved_research else ''}- **Never Does:** {'; '.join(bible.get('never_does') or [])}
+- **Scene & Flow Budget:** {budget.get('min_scenes', 4)}–{budget.get('max_scenes', 6)} scenes total. {budget_formula_line} Thumbnail engine: `{budget.get('thumbnail_engine', 'chatgpt')}` (0 Flow credits).
 
-### Complete Engaging Scene Requirements
-Return BOTH top-level `concept.hook_placement` + `concept.camera_continuity_plan`, AND for EVERY scene specify:
-- `environment`: Exact consistent studio/scene setting from our Pre-Default Environment.
-- `subject_action`: Explicit subject movement from start to finish (plus `start_position`, `end_position`, `tempo_cue`).
-- `camera_angle`: Consistent angle from Camera Angle Matrix without breaking continuity across scenes.
-- `elevation`: Exact camera height/elevation (`floor_level` | `eye_level` | `low_angle_15_up` | `high_45_down` | `overhead_top_down`) specifying where elevation sits.
-- `hook_placement`: Where the hook or progression payoff lands in the short (e.g. `Frame 1 Hook (0.0s-2.5s)`).
-- `cut_and_edit_plan` & `scene_to_scene_transition`: Specific varied cut/edit BEFORE each video clip for viewer engagement (e.g. hard cut on transient, subtle 4% zoom punch-in, contrast freeze frame, diagram interrupt).
-- `narrator_with_assets`: How the narrator explains using our Pre-Default Approved Visual Kit assets alongside the scene action, plus `narration_line` & `voice_tone`.
-- `pacing_mode` (`ELEVATE` | `NORMAL` | `SLOW_TEACH`) & `music_envelope` (`SWELL` | `REDUCE` | `DROP_SILENT`).
-- `thumbnail_prompt`: ChatGPT image prompt (0 Flow credits) using the channel's **LOCKED Thumbnail Style** (strictly separate from the `#F4F3EE` video paper kit): white charcoal & silver chalk on matte pitch-black scratchboard (`#050505`), bold tilted chalk-white (`#F5F5F0`) 2–3 word hook top-left, small thin-bordered monospace tempo badge top-right, luminous white-chalk cross-hatching ONLY on active working muscles, stacked `X` vs `✓` form split (or active Thumbnail Way), zero color accents, clear bottom-right duration corner.
-- `seo.title`: Put searchable mistake/fix phrasing inside the FIRST 45 characters.
-- `seo.description`: 2-sentence hook + bulleted (`- `) form cues + brief safety note.
-- `seo.hashtags`: 3–5 targeted hashtags. Include `seo.pinned_comment_question` or `seo.loopable_closing_cue`.
+### 2. Director Pillars (REQUIRED on Every Scene)
+1. **Hook, Script, Cues & Narration Timing:** 0–2s mute-proof visual hook + sharp spoken hook. Use `"reps"` naturally (never bloated jargon). Fit every `narration_line` to `target_duration_sec` for Kokoro (`{audio_prof.get('voice_id', voice.get('voice_id', 'am_onyx'))}` @ `{audio_prof.get('base_speed', 0.98)}x`) at `2.3–2.5 wps` + `0.35s` breath buffer (`ELEVATE` ~2.55 w/s, `NORMAL` ~2.4 w/s, `SLOW_TEACH` ~2.15 w/s).
+2. **Strict 9-Field Plain-English Biomechanics (no vague clinical terms alone):** `exercise_name`, `body_orientation`, `head_and_neck_placement`, `arms_and_hands_placement`, `legs_and_feet_placement`, `glued_contact_points`, `forbidden_movements`, `start_motion_end`, and `sketch_art_cue` (ONE clean monochrome visual cue per scene).
+3. **Cinematic 3D Orbital Camera (ALL 4 fields REQUIRED; hard cap <= 90° per clip):**
+   - `camera_start_angle` & `camera_end_angle`: `front_center` | `front_left_45` | `front_right_45` | `side_profile_left` | `side_profile_right` | `back_left_45` | `back_right_45` | `back_view` | `low_angle_up` | `high_angle_down` | `overhead_top_down` | `ground_floor_level` | `tight_joint_closeup` | `split_comparison`
+   - `camera_movement`: `locked_static` | `slow_push_in` | `smooth_pull_back` | `smooth_orbit_left_45` | `smooth_orbit_right_45` | `smooth_orbit_left_90` | `smooth_orbit_right_90` | `smooth_arc_top_to_down_45` | `smooth_arc_top_to_down_90` | `smooth_arc_bottom_to_top_45` | `smooth_arc_bottom_to_top_90` | `smooth_diagonal_orbit_up_right` | `smooth_diagonal_orbit_up_left` | `smooth_diagonal_orbit_down_right` | `smooth_diagonal_orbit_down_left` | `gentle_vertical_pan` | `crane_up` | `crane_down` | `subtle_horizontal_track`
+   - `camera_speed`: `very_slow_steady` | `smooth_cinematic`
+   - Use smooth 45°–90° gimbal orbits where two planes teach better; use `locked_static` or `slow_push_in` on precision alignment checks.
+4. **Bounded Micro-Environment (`scene_environment`) & Props (`props_in_scene`):**
+   - Select ONE clean `scene_environment` strictly WITHIN the channel's aesthetic (e.g., bare warm sketchbook floor line, simple charcoal floor mat, minimal vertical wall line, or clean doorway frame when using `concrete_house_slab`). Never break the channel's visual style.
+   - Default `props_in_scene` to `[]` for pure bodyweight drills; pick approved props ONLY when biomechanics require them.
+5. **Subject Emotion & Clean Secondary Drawing:**
+   - `emotion_state` + `emotion_intensity` (`subtle` | `moderate` | `intense`). On active/floor exercise scenes, emotion shows on the **FACE ONLY** (never lifts head or breaks posture).
+   - `secondary_subject`: `none` | `ghosted_pose_comparison` | `minimal_anatomy_diagram` | `clean_sketch_figure` | `progression_inset` (minimal fine-graphite line art ONLY, zero ugly/distorted extra faces).
+6. **Audio, Voice Tone & Google Flow Music Direction:**
+   - Per scene: `voice_tone` (`HOOK_PUNCH` | `EMPATHETIC_MISTAKE` | `SLOW_TEACH` | `BREAKTHROUGH_LIFT` | `WARM_CLOSE`) and `music_cue` (`SUDDEN_HIT` | `SUBTLE_BED` | `MUTE_DROP` | `ELEVATE_SWELL`), plus `pacing_mode` & `music_envelope`.
+   - Top-level `music_direction`: `strategy` (`"reuse_library"` default — prefer saved reusable tracks for consistent brand sound & tight FFmpeg beat sync | `"generate_custom"` only for a one-off mood), `recommended_library_preset` (`"calkith_hook_fix_bed"` | `"calkith_mobility_flow"` | `"calkith_motivation_drive"` | `"calkith_hook_impact_stinger"` | `"calkith_breakthrough_swell"`), `custom_flow_music_prompt` (ready-to-paste zero-vocal Google Flow Music prompt), and `elevation_timestamp_notes`.
+7. **Plain-English Clean Output Rule:** Inside `visual_prompt`, `scene_environment`, and `custom_flow_music_prompt`, use ZERO `#HEX` color codes, ZERO pencil grade tokens (2H, 6B, HB, 4B), and ZERO border/card-frame words.
+- **Allowed `character_layout_ref`:** {', '.join(VALID_LAYOUT_SLOTS)}
+- **Allowed `camera_angle`:** {', '.join(angles_list)}
+- **Allowed `active_muscles_11_group`:** {', '.join(muscles_list)}
+{(f'- **Allowed `emotion_state`:** {", ".join(emotion_keys)}' + chr(10)) if emotion_keys else ''}{(props_block + chr(10)) if props_block else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{validated_research_block}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
+
+### 3. Thumbnail & Shorts SEO Rules
+- `thumbnail_prompt`: ChatGPT image prompt (0 Flow credits) in the channel's locked monochrome white-chalk-on-black scratchboard style, 15% clear top margin for 2–3 bold headline words top-left, small tempo badge top-right, luminous white chalk ONLY on active working muscles, zero color accents, clear bottom-right duration corner.
+- `seo.title`: Put searchable mistake/fix phrasing inside the FIRST 45 characters. `seo.description`: 2-sentence hook + bulleted (`- `) cues + safety note. `seo.hashtags`: 3–5 hashtags + `pinned_comment_question` or `loopable_closing_cue`.
 
 Return STRICT JSON ONLY (no prose outside JSON):
 ```json
 {{
-  "concept": {{"title": "...", "hook": "...", "hook_placement": "Frame 1 (0.0s-2.5s) mistake contrast", "camera_continuity_plan": "Strict side profile locked left-to-right across teaching cues", "angle": "...", "teaching_point": "..."}},
+  "concept": {{"title": "...", "hook": "...", "hook_placement": "Frame 1 (0.0s-2.5s) mistake contrast", "camera_continuity_plan": "Side profile into smooth 45° orbit", "angle": "...", "teaching_point": "..."}},
   "script": {{"objective": "...", "opening_hook": "...", "full_narration": "...", "closing_cta": "...", "loop_or_pinned_comment": "..."}},
+  "music_direction": {{
+    "strategy": "reuse_library",
+    "recommended_library_preset": "hook_to_payoff_arc",
+    "custom_flow_music_prompt": "Zero-vocal minimalist instrumental (~32s, 108 BPM): sharp percussive hook hit at 0-2s, clean drop into low muted bass & snap coaching bed, brief 0.5s silence drop before the fix, bright confident rhythmic swell for the final payoff. Strictly instrumental, no vocals.",
+    "elevation_timestamp_notes": "0-2s hook hit -> 2-20s subtle bed -> 20s mute drop -> 21-32s elevation swell"
+  }},
   "scenes": [
     {{
       "scene_number": 1,
@@ -865,29 +941,39 @@ Return STRICT JSON ONLY (no prose outside JSON):
       "camera_speed": "very_slow_steady",
       "secondary_subject": {{"type": "none", "description": "", "placement": ""}},
       "elevation": "eye_level",
-      "environment": "Clean studio paper canvas floor (#F4F3EE)",
-      "subject_action": "Mannequin enters high plank and lowers slowly over 2-1-1 tempo",
+      "scene_environment": "Bare warm off-white sketchbook paper floor line with clean blank margins",
+      "exercise_name": "Bodyweight Wall Push-Up",
+      "body_orientation": "Strict side profile, head right, feet left, centered full-body with generous blank margins",
+      "head_and_neck_placement": "Neutral spine, eyes looking calmly between hands",
+      "arms_and_hands_placement": "Palms flat at shoulder height, elbows tucked gently downward",
+      "legs_and_feet_placement": "Feet hip-width, heels lightly lifted, straight line from ankles to head",
+      "glued_contact_points": "Palms flat against vertical wall line, toes planted firmly on floor line",
+      "forbidden_movements": "NO sagging hips, NO shrugged shoulders, NO flared elbows",
+      "start_motion_end": "Arms straight -> slow 2s chest lower toward wall -> crisp 1s press back",
+      "sketch_art_cue": "Clean thin dashed spine alignment line from ear through hip to ankle",
+      "subject_action": "Enters high wall plank and lowers slowly over 2-1-1 tempo",
       "hook_placement": "Frame 1 Hook (0.0s-2.5s)",
-      "content_focus": "Wrong vs right elbow track during push-up descent",
-      "voice_tone": "Crisp, focused hook",
+      "content_focus": "Immediate elbow flare vs tuck contrast",
+      "voice_tone": "HOOK_PUNCH",
+      "music_cue": "SUDDEN_HIT",
       "cut_and_edit_plan": "Instant frame-1 freeze contrast -> hard cut + subtle zoom punch on elbow cue",
-      "scene_to_scene_transition": "Hard cut directly on cue beat with subtle zoom punch",
-      "narrator_with_assets": "Over pre-default @Calkith_Sketch side_profile PNG, narrator flags rib flare immediately",
+      "scene_to_scene_transition": "Hard cut directly on cue beat",
+      "narrator_with_assets": "Explains over @Calkith_Sketch side_profile layout ref",
       "pacing_mode": "ELEVATE",
       "music_envelope": "SWELL",
       "emotion_state": "frustration",
       "emotion_intensity": "moderate",
       "props_in_scene": [],
       "active_muscles_11_group": ["chest_pectorals", "triceps"],
-      "start_position": "High plank on hands...",
-      "end_position": "Chest 2 inches above mat...",
+      "start_position": "High wall plank with straight arms...",
+      "end_position": "Chest near wall with tucked elbows...",
       "tempo_cue": "2-1-1 TEMPO",
       "target_duration_sec": 5,
-      "narration_line": "Short line fitting 9-11 words cleanly.",
-      "visual_prompt": "@Calkith_Sketch ..."
+      "narration_line": "Short punchy line fitting 9-11 words cleanly.",
+      "visual_prompt": "@Calkith_Sketch modest athletic sketch figure performing wall push-up on clean paper floor line..."
     }}
   ],
-  "thumbnail_prompt": "@Calkith_Sketch ...",
+  "thumbnail_prompt": "Strictly monochrome white charcoal and silver chalk on matte pitch-black scratchboard paper...",
   "seo": {{
     "title": "...",
     "description": "Hook sentence 1. Hook sentence 2.\\n\\n- Cue 1\\n- Cue 2\\n\\nStop if you feel joint pain.",
@@ -1015,6 +1101,7 @@ def get_or_build_packet_record(db: Session, project_id: int) -> ProductionPacket
         scenes_json=validated["scenes"],
         thumbnail_prompt=validated["thumbnail_prompt"],
         seo_json=validated["seo"],
+        music_direction_json=validated["music_direction"],
         credit_summary=validated["credit_summary"],
         timing_validation=validated["timing_validation"],
         synthetic_content_disclosed=False,
@@ -1026,6 +1113,7 @@ def get_or_build_packet_record(db: Session, project_id: int) -> ProductionPacket
         scenes_json=validated["scenes"],
         thumbnail_prompt=validated["thumbnail_prompt"],
         seo_json=validated["seo"],
+        music_direction_json=validated["music_direction"],
         credit_summary=validated["credit_summary"],
         timing_validation=validated["timing_validation"],
         gate2_synthetic_disclosed=bool(pub.synthetic_content_disclosed) if pub else False,
@@ -1381,4 +1469,161 @@ def render_monochrome_diagram_card(
         "mp4_path": rel_mp4,
         "credits_used": 0,
         "verified": clip.verified,
+    }
+
+
+def reverse_and_reset_gate1(
+    db: Session,
+    project_id: int,
+    *,
+    reason: str = "",
+    clear_scenes: bool = True,
+) -> dict[str, Any]:
+    """Safely archive current ProductionPacket + ScriptVersion snapshot and reset Gate 1 to SCRIPT_DRAFT.
+
+    Guarantees:
+    - Never deletes the project or hits duplicate-project conflicts.
+    - Preserves `project.title`, `channel_id`, and any attached `concept.validated_research`.
+    - Archives previous packet & latest script into `packet_history_json` with status `SUPERSEDED`.
+    - Never deletes reusable Channel Brain assets on disk (only removes stale draft Scene rows &
+      project-local `timing.json` / cached draft TTS WAV pointers when `clear_scenes=True`).
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise ValueError(f"Project #{project_id} not found.")
+
+    pkt = get_or_build_packet_record(db, project_id)
+    latest_script = (
+        db.query(ScriptVersion)
+        .filter_by(project_id=project_id)
+        .order_by(ScriptVersion.version.desc())
+        .first()
+    )
+
+    now_iso = _utcnow().isoformat()
+    history = list(pkt.packet_history_json) if isinstance(pkt.packet_history_json, list) else []
+    archive_entry = {
+        "archive_version": len(history) + 1,
+        "status": "SUPERSEDED",
+        "archived_at": now_iso,
+        "reason": (reason or "").strip() or "Reversed Gate 1 to restart Claude Director packet",
+        "previous_project_stage": project.stage,
+        "previous_gate1_approved": bool(pkt.gate1_approved),
+        "concept": dict(pkt.concept or {}),
+        "full_script": dict(pkt.full_script or {}),
+        "scenes_json": list(pkt.scenes_json or []),
+        "thumbnail_prompt": pkt.thumbnail_prompt or "",
+        "seo_json": dict(pkt.seo_json or {}),
+        "music_direction_json": dict(pkt.music_direction_json or {}),
+        "credit_summary": dict(pkt.credit_summary or {}),
+        "generator_service": pkt.generator_service or "claude",
+        "script_snapshot": (
+            {
+                "version": latest_script.version,
+                "status": latest_script.status,
+                "objective": latest_script.objective,
+                "hook": latest_script.hook,
+                "narration": latest_script.narration,
+                "cta": latest_script.cta,
+            }
+            if latest_script
+            else None
+        ),
+    }
+    history.append(archive_entry)
+
+    # Preserve any validated research attached to the concept so fresh Claude prompt builds on it
+    preserved_concept: dict[str, Any] = {"title": project.title}
+    if isinstance(pkt.concept, dict) and pkt.concept.get("validated_research"):
+        preserved_concept["validated_research"] = pkt.concept["validated_research"]
+
+    cleared_scenes_count = 0
+    cleared_timing_file = False
+    cleared_tts_cache_files = 0
+    if clear_scenes:
+        old_scenes = db.query(Scene).filter_by(project_id=project_id).all()
+        cleared_scenes_count = len(old_scenes)
+        for sc in old_scenes:
+            db.delete(sc)
+
+        # Clear project-local timing.json & cached draft audio pointers (never touch Channel Brain assets!)
+        proj_dir = settings.data_dir / "projects" / str(project_id)
+        for timing_cand in (proj_dir / "audio" / "timing.json", proj_dir / "timing.json"):
+            if timing_cand.exists():
+                timing_cand.unlink(missing_ok=True)
+                cleared_timing_file = True
+        audio_dir = proj_dir / "audio"
+        if audio_dir.exists():
+            for wav_p in audio_dir.glob("scene_*.wav"):
+                wav_p.unlink(missing_ok=True)
+                cleared_tts_cache_files += 1
+        edit = db.query(EditingProject).filter_by(project_id=project_id).first()
+        if edit and isinstance(edit.timeline, dict):
+            tl = dict(edit.timeline)
+            tl.pop("timing_json_path", None)
+            tl.pop("voiceover_path", None)
+            tl.pop("audio_first_summary", None)
+            edit.timeline = tl
+            flag_modified(edit, "timeline")
+
+    # Reset Gate 1 + Gate 2 flags cleanly while preserving history & validated research
+    pkt.status = "DRAFT"
+    pkt.concept = preserved_concept
+    pkt.full_script = {}
+    pkt.scenes_json = []
+    pkt.music_direction_json = {}
+    pkt.credit_summary = {}
+    pkt.timing_validation = {}
+    pkt.raw_json = ""
+    pkt.repaired_once = False
+    pkt.gate1_approved = False
+    pkt.gate1_safety_checked = False
+    pkt.gate1_notes = ""
+    pkt.gate1_approved_at = None
+    pkt.gate2_approved = False
+    pkt.gate2_follow_along_checked = False
+    pkt.gate2_notes = ""
+    pkt.gate2_approved_at = None
+    pkt.packet_history_json = history
+    flag_modified(pkt, "packet_history_json")
+    flag_modified(pkt, "concept")
+
+    if latest_script:
+        latest_script.status = "SUPERSEDED"
+        latest_script.safety_checked = False
+
+    prev_stage = project.stage
+    project.stage = "SCRIPT_DRAFT"
+    from app.timing import record_stage_change
+
+    if prev_stage != "SCRIPT_DRAFT":
+        record_stage_change(db, project, old_stage=prev_stage, new_stage="SCRIPT_DRAFT")
+
+    db.add(
+        AgentLog(
+            project_id=project_id,
+            level="INFO",
+            adapter="gate1_reset",
+            message=(
+                f"Reversed Gate 1 & archived Packet v{archive_entry['archive_version']} (SUPERSEDED). "
+                f"Stage: {prev_stage} → SCRIPT_DRAFT. Cleared scenes={cleared_scenes_count}, "
+                f"timing_removed={cleared_timing_file}, tts_wavs_removed={cleared_tts_cache_files}. "
+                f"Reason: {archive_entry['reason']}"
+            ),
+        )
+    )
+    db.commit()
+    db.refresh(pkt)
+    return {
+        "reversed": True,
+        "project_id": project_id,
+        "previous_stage": prev_stage,
+        "new_stage": project.stage,
+        "archive_version": archive_entry["archive_version"],
+        "cleared_scenes_count": cleared_scenes_count,
+        "cleared_timing_file": cleared_timing_file,
+        "cleared_tts_cache_files": cleared_tts_cache_files,
+        "preserved_validated_research": bool(preserved_concept.get("validated_research")),
     }

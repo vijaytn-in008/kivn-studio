@@ -48,6 +48,7 @@ from app.packet_service import (
     render_monochrome_diagram_card,
     reopen_gate_on_edit,
     resolve_matched_sketch_layout_refs,
+    reverse_and_reset_gate1,
     sync_packet_to_project_tables,
     validate_packet_payload,
 )
@@ -82,6 +83,7 @@ def _serialize_packet(db: Session, pkt: ProductionPacket) -> dict[str, Any]:
             "scenes": pkt.scenes_json or [],
             "thumbnail_prompt": pkt.thumbnail_prompt or "",
             "seo": pkt.seo_json or {},
+            "music_direction": pkt.music_direction_json or {},
         },
         db=db,
         channel_id=project.channel_id,
@@ -137,6 +139,19 @@ def _serialize_packet(db: Session, pkt: ProductionPacket) -> dict[str, Any]:
         "scenes": scenes_enriched,
         "thumbnail_prompt": reval["thumbnail_prompt"],
         "seo": reval["seo"],
+        "music_direction": reval["music_direction"],
+        "packet_history_count": len(pkt.packet_history_json) if isinstance(pkt.packet_history_json, list) else 0,
+        "packet_history": [
+            {
+                "archive_version": h.get("archive_version"),
+                "status": h.get("status", "SUPERSEDED"),
+                "archived_at": h.get("archived_at"),
+                "reason": h.get("reason", ""),
+                "previous_project_stage": h.get("previous_project_stage"),
+                "scene_count": len(h.get("scenes_json") or []),
+            }
+            for h in (pkt.packet_history_json if isinstance(pkt.packet_history_json, list) else [])[-10:]
+        ],
         "credit_summary": reval["credit_summary"],
         "timing_validation": reval["timing_validation"],
         "validation": {"valid": reval["valid"], "errors": reval["errors"], "warnings": reval["warnings"]},
@@ -340,6 +355,7 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
     pkt.scenes_json = validated["scenes"]
     pkt.thumbnail_prompt = validated["thumbnail_prompt"]
     pkt.seo_json = validated["seo"]
+    pkt.music_direction_json = validated["music_direction"]
     pkt.credit_summary = validated["credit_summary"]
     pkt.timing_validation = validated["timing_validation"]
     pkt.generator_service = used_service
@@ -373,6 +389,7 @@ class PacketSaveIn(BaseModel):
     scenes: list[dict[str, Any]] | None = None
     thumbnail_prompt: str | None = None
     seo: dict[str, Any] | None = None
+    music_direction: dict[str, Any] | None = None
     target_duration_sec: int | None = None
 
 
@@ -398,6 +415,7 @@ def save_production_packet(project_id: int, payload: PacketSaveIn, db: Session =
             "scenes": payload.scenes if payload.scenes is not None else (pkt.scenes_json or []),
             "thumbnail_prompt": payload.thumbnail_prompt if payload.thumbnail_prompt is not None else (pkt.thumbnail_prompt or ""),
             "seo": payload.seo if payload.seo is not None else (pkt.seo_json or {}),
+            "music_direction": payload.music_direction if payload.music_direction is not None else (pkt.music_direction_json or {}),
         }
 
     validated = validate_packet_payload(
@@ -413,6 +431,7 @@ def save_production_packet(project_id: int, payload: PacketSaveIn, db: Session =
     pkt.scenes_json = validated["scenes"]
     pkt.thumbnail_prompt = validated["thumbnail_prompt"]
     pkt.seo_json = validated["seo"]
+    pkt.music_direction_json = validated["music_direction"]
     pkt.credit_summary = validated["credit_summary"]
     pkt.timing_validation = validated["timing_validation"]
     if payload.raw_json:
@@ -609,6 +628,28 @@ class ChatGptThumbnailIn(BaseModel):
     attach_approved_ref: bool = True
     layout_ref_hint: str = ""
     custom_prompt: str | None = None
+
+
+class ReverseGate1In(BaseModel):
+    reason: str = ""
+    clear_scenes: bool = True
+
+
+@router.post("/projects/{project_id}/gate1/reverse-and-reset")
+def reverse_gate1_endpoint(project_id: int, payload: ReverseGate1In | None = None, db: Session = Depends(get_db)):
+    """Archive current packet + script as SUPERSEDED, reset Gate 1 & stage to SCRIPT_DRAFT cleanly."""
+    body = payload or ReverseGate1In()
+    try:
+        res = reverse_and_reset_gate1(
+            db,
+            project_id,
+            reason=body.reason,
+            clear_scenes=body.clear_scenes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    pkt = get_or_build_packet_record(db, project_id)
+    return {**res, "packet": _serialize_packet(db, pkt)}
 
 
 @router.post("/projects/{project_id}/thumbnail-chatgpt")

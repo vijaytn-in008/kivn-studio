@@ -682,11 +682,139 @@ def add_music_track(channel_id: int, payload: MusicTrackIn, db: Session = Depend
     return {"id": row.id, "channel_id": row.channel_id, "title": row.title, "track_role": row.track_role}
 
 
+class GenerateMusicPresetIn(BaseModel):
+    prompt_text: str
+    title: str = ""
+    mood: str = ""
+    bpm: int | None = None
+    track_role: str = "primary_bed"
+    account_key: str | None = None
+
+
+@router.post("/channels/{channel_id}/music-presets/generate")
+def generate_music_preset_in_flow(
+    channel_id: int,
+    payload: GenerateMusicPresetIn,
+    db: Session = Depends(get_db),
+):
+    """Open Google Flow Music with the preset's zero-vocal prompt pre-pasted (manual Generate click)."""
+    from app.adapters.flow_music.adapter import open_flow_music_in_browser
+    from app.browser.runtime import AccountAccessDenied
+
+    brain = get_or_seed_channel_brain(db, channel_id)
+    music_route = normalize_ai_routing(brain.ai_routing).get("music", {})
+    acct_key = (
+        payload.account_key.strip()
+        if payload.account_key and payload.account_key.strip()
+        else (str(music_route.get("primary_account") or "").strip() or None)
+    )
+    if not payload.prompt_text.strip():
+        raise HTTPException(status_code=400, detail="prompt_text is required.")
+    try:
+        res = open_flow_music_in_browser(prompt_text=payload.prompt_text.strip(), account_key=acct_key)
+    except AccountAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {
+        "status": res.status,
+        "pause_reason": res.pause_reason,
+        "message": res.message,
+        "external_url": res.external_url,
+        "screenshot_path": res.screenshot_path,
+    }
+
+
+@router.post("/channels/{channel_id}/music-tracks/upload", status_code=201)
+async def upload_channel_music_track(
+    channel_id: int,
+    file: UploadFile = File(...),
+    title: str = Form(...),
+    mood: str = Form(""),
+    bpm: str = Form(""),
+    track_role: str = Form("primary_bed"),
+    prompt: str = Form(""),
+    plan_note: str = Form("Google Flow Music — verify commercial rights before monetizing"),
+    db: Session = Depends(get_db),
+):
+    """Upload & ffprobe-verify a reusable channel audio track (.wav/.mp3/.m4a/.ogg/.flac) stored at 0600."""
+    from app.adapters.video_editor.qa_checks import check_audio_track
+
+    get_or_seed_channel_brain(db, channel_id)
+    allowed_exts = {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac"}
+    orig_ext = Path(file.filename or "track.wav").suffix.lower()
+    if orig_ext not in allowed_exts:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio format '{orig_ext}'. Use: {', '.join(sorted(allowed_exts))}")
+
+    chan_dir = settings.data_dir / "channels" / str(channel_id) / "music"
+    chan_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        chan_dir.chmod(0o700)
+    except OSError:
+        pass
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", title.strip()).strip("_")[:60] or "track"
+    dest = chan_dir / f"{safe_stem}_{uuid.uuid4().hex[:6]}{orig_ext}"
+    raw_bytes = await file.read()
+    dest.write_bytes(raw_bytes)
+    try:
+        dest.chmod(0o600)
+    except OSError:
+        pass
+
+    chk = check_audio_track(dest)
+    if not chk.get("ok"):
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Invalid audio file: {chk.get('error')}")
+
+    rel_path = str(dest.relative_to(settings.data_dir))
+    role = track_role if track_role in ("primary_bed", "elevation_stinger") else "primary_bed"
+    bpm_val = int(bpm) if bpm.strip().isdigit() else None
+    row = MusicLibraryTrack(
+        channel_id=channel_id,
+        title=title.strip(),
+        mood=mood.strip(),
+        bpm=bpm_val,
+        duration_sec=float(chk.get("duration_sec") or 0.0),
+        track_role=role,
+        prompt=prompt.strip(),
+        file_path=rel_path,
+        plan_note=plan_note.strip(),
+        approved=True,
+    )
+    db.add(row)
+    db.add(AgentLog(level="INFO", adapter="music_library", message=f"Stored reusable music track '{row.title}' ({row.duration_sec:.1f}s, {role}) for channel #{channel_id}."))
+    db.commit()
+    db.refresh(row)
+    return {
+        "id": row.id,
+        "channel_id": row.channel_id,
+        "title": row.title,
+        "track_role": row.track_role,
+        "duration_sec": row.duration_sec,
+        "bpm": row.bpm,
+        "file_path": row.file_path,
+        "audio_url": f"/api/brain/music-tracks/{row.id}/file",
+    }
+
+
+@router.get("/music-tracks/{track_id}/file")
+def stream_music_track_file(track_id: int, db: Session = Depends(get_db)):
+    row = db.query(MusicLibraryTrack).filter_by(id=track_id).first()
+    if not row or not row.file_path:
+        raise HTTPException(status_code=404, detail="Music track audio file not found.")
+    full = (settings.data_dir / row.file_path).resolve()
+    if settings.data_dir.resolve() not in full.parents or not full.exists():
+        raise HTTPException(status_code=404, detail="Audio file missing on disk.")
+    return FileResponse(full)
+
+
 @router.delete("/music-tracks/{track_id}")
 def delete_music_track(track_id: int, db: Session = Depends(get_db)):
     row = db.query(MusicLibraryTrack).filter_by(id=track_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="Music track not found.")
+    if row.file_path:
+        full = (settings.data_dir / row.file_path).resolve()
+        if settings.data_dir.resolve() in full.parents and full.exists():
+            full.unlink(missing_ok=True)
     db.delete(row)
     db.commit()
     return {"deleted": True, "id": track_id}

@@ -538,6 +538,8 @@ class ProductionPacket(Base):
     scenes_json: Mapped[list] = mapped_column(JSON, default=list)
     thumbnail_prompt: Mapped[str] = mapped_column(Text, default="")
     seo_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    music_direction_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    packet_history_json: Mapped[list] = mapped_column(JSON, default=list)
     credit_summary: Mapped[dict] = mapped_column(JSON, default=dict)
     timing_validation: Mapped[dict] = mapped_column(JSON, default=dict)
     generator_service: Mapped[str] = mapped_column(String(40), default="claude")

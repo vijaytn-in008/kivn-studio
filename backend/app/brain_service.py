@@ -124,9 +124,45 @@ def normalize_ai_routing(routing: dict[str, Any] | None) -> dict[str, dict[str, 
         }
     return normalized
 
+FLOW_MODEL_PRICING: dict[str, dict[str, Any]] = {
+    "omni_1_2_720p": {
+        "label": "Gemini Omni Flash 1.2 · 720p (3 cr/sec, 6 cr/sec past 10s)",
+        "mode": "per_sec",
+        "credits_per_sec": 3,
+        "credits_per_sec_over_10s": 6,
+    },
+    "omni_1_2_360p": {
+        "label": "Gemini Omni Flash 1.2 · 360p Draft (1 cr/sec, 2 cr/sec past 10s)",
+        "mode": "per_sec",
+        "credits_per_sec": 1,
+        "credits_per_sec_over_10s": 2,
+    },
+    "veo_3_1_lite": {
+        "label": "Veo 3.1 Lite · 720p (10 cr/clip flat)",
+        "mode": "per_clip",
+        "credits_per_clip": 10,
+    },
+}
+
+
+def estimate_flow_scene_credits(duration_sec: float, budget: dict[str, Any] | None = None) -> int:
+    """Calculate exact Google Flow credits for one clip using the channel's active model."""
+    b = {**DEFAULT_PRODUCTION_BUDGET, **(budget or {})}
+    model_key = str(b.get("flow_model") or "veo_3_1_lite").strip().lower()
+    spec = FLOW_MODEL_PRICING.get(model_key)
+    if spec and spec.get("mode") == "per_sec":
+        import math
+        secs = max(1, int(math.ceil(float(duration_sec or 4.0))))
+        if secs <= 10:
+            return secs * int(spec["credits_per_sec"])
+        return (10 * int(spec["credits_per_sec"])) + ((secs - 10) * int(spec["credits_per_sec_over_10s"]))
+    return int(b.get("credits_per_flow_clip") or 10)
+
+
 DEFAULT_PRODUCTION_BUDGET: dict[str, Any] = {
     "min_scenes": 4,
     "max_scenes": 6,
+    "flow_model": "veo_3_1_lite",
     "credits_per_flow_clip": 10,
     "max_flow_credits": 48,
     "thumbnail_engine": "chatgpt",
@@ -715,7 +751,9 @@ def sanitize_ai_visual_prompt(text: str, *, append_negatives: bool = True) -> st
     - Replaces #XXXXXX hex codes with plain English color descriptions.
     - Replaces pencil grade tokens (2H, 6B, HB, 4B) with plain English so generators never print '2H' in margins.
     - Strips border words ('card surface', 'pencil framing lines', 'crisp white card').
-    - Appends clean negative directive against text/numbers/hex/border boxes.
+    - Strips pink-elephant phrases ('extra limbs', 'whip pans', 'shaky handheld', 'neon', 'red/green', etc.)
+      so Omni 1.2 / Veo never hallucinates them even if Claude writes them inside scene.visual_prompt.
+    - Normalizes punctuation cleanly so duplicate clauses or 'text no text' artifacts never occur.
     """
     out = (text or "").strip()
     if not out:
@@ -732,13 +770,34 @@ def sanitize_ai_visual_prompt(text: str, *, append_negatives: bool = True) -> st
         r"\bpencil framing lines?\b",
         r"\bcrisp white card\b",
         r"\bwhite card border\b",
+        r"\b(?:no|zero|without|avoid)\s+extra\s+limbs?\b",
+        r"\bextra\s+limbs?\b",
+        r"\b(?:no|zero|without|avoid)\s+limb\s+morphing\b",
+        r"\blimb\s+morphing\b",
+        r"\b(?:no|zero|without|avoid)\s+shaky\s+handheld(?:\s+motion)?\b",
+        r"\bshaky\s+handheld(?:\s+motion)?\b",
+        r"\b(?:no|zero|without|avoid)\s+whip\s+pans?\b",
+        r"\bwhip\s+pans?\b",
+        r"\b(?:no|zero|without|avoid)\s+neon(?:\s+glow|\s+accents?|\s+highlights?)?\b",
+        r"\bneon\b",
+        r"\b(?:no|zero|without|avoid)\s+red\s*/\s*green(?:\s+highlights?|\s+cues?)?\b",
+        r"\bred\s*/\s*green\b",
+        r"\b(?:no|zero|without|avoid)\s+(?:creepy|deformed|distorted|warped|ugly)(?:\s+second)?\s+(?:face|faces|limbs?)?\b",
+        r"\b(?:creepy|deformed|warped)\b",
     ):
         out = re.sub(phrase, "", out, flags=re.IGNORECASE)
+    out = re.sub(r"\btext\s+no\s+text\b", "no text", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bno\s+text\s*,?\s*no\s+text\b", "no text", out, flags=re.IGNORECASE)
     out = re.sub(r"\(\s*\)", "", out)
+    out = re.sub(r"\s*,\s*,+", ", ", out)
+    out = re.sub(r"\.\s*\.+", ".", out)
+    out = re.sub(r",\s*\.", ".", out)
     out = re.sub(r"\s{2,}", " ", out).strip()
     out = re.sub(r"\s+([,.;:])", r"\1", out)
+    out = out.strip(" ,;")
     if append_negatives and "no margin labels" not in out.lower():
-        out = f"{out} no text, no numbers, no hex codes, no border box, no margin labels."
+        sep = " " if out.endswith((".", "!", "?")) else ". "
+        out = f"{out}{sep}Clean blank margins, no text, no labels, no hex codes, no border box, no margin labels."
     return out
 
 
@@ -781,6 +840,70 @@ DEFAULT_CALKITH_MUSIC_PRESETS: list[dict[str, Any]] = [
             "Strictly instrumental, zero vocals, no singing, no spoken words. ~15 seconds, 112 BPM. "
             "Crisp 1-second reverse-cymbal riser into an instant, punchy, confident minimalist beat drop designed "
             "for the exact breakthrough cue when the exercise fix clicks. Tight, clean tail."
+        ),
+    },
+    {
+        "preset_key": "calkith_hook_fix_bed",
+        "title": "Calkith Form-Fix Bed (Reusable)",
+        "track_role": "primary_bed",
+        "duration_sec": 45,
+        "bpm": 104,
+        "mood": "dry minimal coaching groove",
+        "prompt": (
+            "Minimalist warm lo-fi coaching beat, 104 BPM, strictly instrumental, zero vocals, no guitar or piano "
+            "melody cluttering midrange. Tight dry kick, subtle rimshot, soft warm sub-bass pulse, crisp steady rhythmic "
+            "pocket. Clean consistent energy designed to sit smoothly under male coaching voiceover."
+        ),
+    },
+    {
+        "preset_key": "calkith_mobility_flow",
+        "title": "Calkith Mobility & Flexibility Flow (Reusable)",
+        "track_role": "primary_bed",
+        "duration_sec": 45,
+        "bpm": 88,
+        "mood": "calm ambient breath pulse",
+        "prompt": (
+            "Calm ambient electronic chill groove, 88 BPM, strictly instrumental, no vocals. Soft pulsing low bass, "
+            "airy atmospheric pad kept dark and low-mid focused, delicate shaker groove, smooth meditative discipline "
+            "vibe matching slow controlled breathing and stretching."
+        ),
+    },
+    {
+        "preset_key": "calkith_motivation_drive",
+        "title": "Calkith Motivation Drive (Reusable)",
+        "track_role": "primary_bed",
+        "duration_sec": 45,
+        "bpm": 116,
+        "mood": "clean athletic training pulse",
+        "prompt": (
+            "Clean modern minimalist electronic training pulse, 116 BPM, strictly instrumental, zero vocals, "
+            "no distorted phonk cowbells. Punchy understated bassline, crisp hi-hat ticks, determined athletic focus "
+            "without aggressive harshness."
+        ),
+    },
+    {
+        "preset_key": "calkith_hook_impact_stinger",
+        "title": "Calkith Frame-1 Hook Hit Stinger",
+        "track_role": "elevation_stinger",
+        "duration_sec": 3,
+        "bpm": 108,
+        "mood": "tight scroll-stopper thump",
+        "prompt": (
+            "Short crisp 3-second minimalist percussive impact hit, tight deep sub-bass thump with short wooden snap "
+            "transient and fast clean decay, strictly instrumental, no reverb tail wash, zero vocals."
+        ),
+    },
+    {
+        "preset_key": "calkith_breakthrough_swell",
+        "title": "Calkith Breakthrough Swell Stinger",
+        "track_role": "elevation_stinger",
+        "duration_sec": 10,
+        "bpm": 108,
+        "mood": "1s riser -> confident payoff groove",
+        "prompt": (
+            "Short minimalist 10-second breakthrough beat drop, starts with a clean 1-second reverse-cymbal riser "
+            "straight into a confident warm bass groove and crisp clap rhythm, uplifting athletic clarity, "
+            "strictly instrumental, zero vocals."
         ),
     },
 ]
@@ -1834,6 +1957,9 @@ def assemble_stage_prompt(
             sections.append(exclusion_block)
         sections.append(
             f"**Total Duration Target ({target_total_sec}s):** Sum of all scenes' `target_duration_sec` MUST equal ~{target_total_sec}s.\n"
+            f"**Main Director Authority:** Specify `scene_environment` (clean micro-setting strictly inside channel aesthetic), "
+            f"9-field plain-English body placement, 3D orbital camera (`<= 90°`), face-only emotion cues on active/floor drills, "
+            f"per-scene `voice_tone` + `music_cue`, and top-level `music_direction` (`reuse_library` | `generate_custom` + Flow Music prompt).\n"
             f"**Voice Pacing (Kokoro {ap.get('voice_id', 'am_onyx')} @ {ap.get('base_speed', 0.98)}x):** "
             f"Target {voice.get('target_wps_min', 2.3)}-{voice.get('target_wps_max', 2.5)} words/sec. "
             f"Pacing modes: ELEVATE (hook/payoff), NORMAL, SLOW_TEACH (form cues). {voice.get('sentence_style', '')}"
@@ -2138,11 +2264,8 @@ VALID_SECONDARY_SUBJECT_TYPES: tuple[str, ...] = (
 )
 
 SECONDARY_SUBJECT_ANTI_UGLY_GUARDRAIL = (
-    "Secondary visual element MUST be rendered strictly as a clean, tasteful, minimalist fine-graphite "
-    "architectural/anatomical line drawing with crisp accurate proportions and subtle soft shading; "
-    "faceless or lightly suggested minimal contour lines ONLY—NEVER draw an ugly, distorted, creepy, or "
-    "deformed second face or warped extra limbs; keep cleanly separated from the main character with "
-    "generous blank sketchbook paper breathing room."
+    "Render the secondary element as a clean minimalist fine-graphite line drawing with accurate proportions "
+    "and soft shading, clearly separated from the main figure with generous blank sketchbook paper space."
 )
 
 
@@ -2167,22 +2290,16 @@ def build_orbital_camera_instruction(
     end_angle: str,
     speed: str = "very_slow_steady",
 ) -> str:
-    """Compile cinematic stabilized gimbal direction for Google Flow / ChatGPT Images."""
-    sa = (start_angle or "side_profile_right").replace("_", " ")
-    mv = (movement or "locked_static").replace("_", " ")
-    ea = (end_angle or start_angle or "side_profile_right").replace("_", " ")
-    spd = (speed or "very_slow_steady").replace("_", " ")
-    if movement in ORBITAL_CAMERA_MOVEMENTS or sa != ea:
-        return (
-            f"Cinematic stabilized gimbal camera starts at {sa} and executes a {spd} {mv} around the stationary "
-            f"exercising subject, settling cleanly at {ea}. Subject stays firmly anchored in position while ONLY "
-            "the camera orbits smoothly around him; zero shaky handheld motion, zero whip pans, zero limb morphing, "
-            "constant distance and horizon level."
-        )
-    return (
-        f"Cinematic stabilized gimbal camera at {sa} executing a {spd} {mv}; steady horizon level, crisp biomechanics "
-        "alignment visibility, zero shaky handheld motion, zero whip pans, zero angles that obscure exercise alignment."
-    )
+    """Compile concise positive camera direction for Google Flow (zero pink-elephant negatives)."""
+    sa = (start_angle or "side_profile_right").replace("_", " ").strip()
+    mv = (movement or "locked_static").strip().lower()
+    mv_label = mv.replace("smooth_", "").replace("_", " ").strip()
+    ea = (end_angle or start_angle or "side_profile_right").replace("_", " ").strip()
+    if mv == "locked_static" and sa == ea:
+        return f"Locked static camera at {sa}, completely still frame."
+    if mv in ORBITAL_CAMERA_MOVEMENTS or sa != ea:
+        return f"Smooth steady camera {mv_label} from {sa} to {ea} while the subject stays anchored in place."
+    return f"Smooth steady camera {mv_label} at {sa}, level horizon, keeping full body clearly framed."
 
 
 def build_gemini_discovery_prompt(

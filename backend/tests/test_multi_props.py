@@ -261,5 +261,4 @@ def test_flow_empty_prop_floor_and_max_3_reference_priority(env, monkeypatch):
     assert "frustration" in refs[2]
     assert "Physics:" in seen[1]["prompt_text"]
     assert "rock-solid" in seen[1]["prompt_text"]
-    prop_line = seen[1]["prompt_text"].split("Scene Props & Grounding:")[1].split("\n")[0]
-    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", prop_line)
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", seen[1]["prompt_text"])

@@ -27,6 +27,15 @@ export function EditingWorkbenchPanel({
   const [preset, setPreset] = useState("youtube_shorts_1080x1920");
   const [styleGrade, setStyleGrade] = useState("obsidian_matte");
   const [musicPrompt, setMusicPrompt] = useState("");
+  const [musicDir, setMusicDir] = useState<any>(null);
+
+  useEffect(() => {
+    void apiGet<any>(`/api/packets/projects/${project.id}`)
+      .then((p) => {
+        if (p?.music_direction) setMusicDir(p.music_direction);
+      })
+      .catch(() => {});
+  }, [project.id]);
   const [voVol, setVoVol] = useState(0.85);
   const [voStartSec, setVoStartSec] = useState<string>("");
   const [voEndSec, setVoEndSec] = useState<string>("");
@@ -465,6 +474,57 @@ export function EditingWorkbenchPanel({
               value={voScript}
               onChange={(e) => setVoScript(e.target.value)}
             />
+          </div>
+        )}
+
+        {musicDir && (
+          <div className="music-direction-card" style={{ marginBottom: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: 12.5 }}>Claude Music Direction</strong>
+                <span className="badge cyan mono">{(musicDir.strategy || "reuse_library").toUpperCase()}</span>
+                <span className="badge mono">{musicDir.recommended_library_preset || "hook_to_payoff_arc"}</span>
+              </div>
+              <div className="btn-row">
+                <button
+                  className="btn sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(musicDir.custom_flow_music_prompt || "");
+                      onNotice("ok", "Copied Flow Music prompt!");
+                    } catch { /* ignore */ }
+                  }}
+                >
+                  Copy Flow Music Prompt
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={busy !== null}
+                  onClick={async () => {
+                    setBusy("flow-music");
+                    try {
+                      const res = await apiSend<any>(`/api/editing/projects/${project.id}/generate-flow-music`, "POST", {
+                        custom_prompt: musicDir.custom_flow_music_prompt || undefined,
+                      });
+                      if (res.prompt) setMusicPrompt(res.prompt);
+                      onNotice("ok", `Opened Flow Music: ${res.message}`);
+                    } catch (err) {
+                      onNotice("error", err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                >
+                  Open in Flow Music
+                </button>
+              </div>
+            </div>
+            {musicDir.elevation_timestamp_notes && (
+              <div className="muted" style={{ fontSize: 11.5 }}>{musicDir.elevation_timestamp_notes}</div>
+            )}
+            {musicDir.custom_flow_music_prompt && (
+              <pre className="mono">{musicDir.custom_flow_music_prompt}</pre>
+            )}
           </div>
         )}
 

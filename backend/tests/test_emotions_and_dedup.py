@@ -216,7 +216,7 @@ def test_emotion_upload_approve_generate_and_flow_injection(env, monkeypatch):
     sent_prompt = seen_flow[0]["prompt_text"]
     assert "knotted brows" in sent_prompt.lower()
     assert "Strong, unmistakable high-intensity expression" in sent_prompt
-    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", sent_prompt.split("Character Expression")[1].split("\n")[0])
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", sent_prompt)
     assert any("frustration" in p for p in seen_flow[0]["reference_image_paths"])
 
 

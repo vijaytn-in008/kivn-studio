@@ -51,7 +51,27 @@ export function FlowProductionPanel({
   const [editingLineSceneId, setEditingLineSceneId] = useState<number | null>(null);
   const [lineDraft, setLineDraft] = useState<{ duration_sec: number; narration_segment: string }>({ duration_sec: 5, narration_segment: "" });
   const [flowUrlDraft, setFlowUrlDraft] = useState<string>("");
+  const [flowAudioMode, setFlowAudioMode] = useState<"silent_flow" | "flow_scene_music">("silent_flow");
   const [extraRefsByScene, setExtraRefsByScene] = useState<Record<number, string[]>>({});
+
+  const updateFlowAudioMode = async (nextMode: "silent_flow" | "flow_scene_music") => {
+    setBusy("flow-audio-mode");
+    try {
+      await apiSend(`/api/flow/projects/${project.id}/flow-audio-mode`, "PUT", { flow_audio_mode: nextMode });
+      setFlowAudioMode(nextMode);
+      onNotice(
+        "ok",
+        nextMode === "flow_scene_music"
+          ? "Flow Audio: Instrumental Music per scene (Auto-Assemble will keep & duck clip audio, skipping extra Music Library track)."
+          : "Flow Audio: Silent Flow (use Music Library track or pure Kokoro narration in Editing)."
+      );
+      await loadQueue();
+    } catch (err) {
+      onNotice("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const saveFlowProjectUrl = async () => {
     setBusy("flow-url");
@@ -102,6 +122,9 @@ export function FlowProductionPanel({
       const data = await apiGet<any>(`/api/flow/projects/${project.id}/queue`);
       setQueue(data);
       setFlowUrlDraft(data?.flow_project_url || "");
+      if (data?.flow_audio_mode === "flow_scene_music" || data?.flow_audio_mode === "silent_flow") {
+        setFlowAudioMode(data.flow_audio_mode);
+      }
       const list = data?.scenes || [];
       if (data?.active_target?.project_id === project.id && data?.active_target?.scene_id) {
         const idx = list.findIndex((s: any) => s.scene_id === data.active_target.scene_id);
@@ -203,6 +226,7 @@ export function FlowProductionPanel({
       const res = await apiSend<any>(`/api/flow/scenes/${sceneId}/prepare-in-flow`, "POST", {
         flow_project_url: flowUrlDraft.trim() || undefined,
         extra_reference_asset_ids: extraIds,
+        flow_audio_mode: flowAudioMode,
       });
       const hasAttachErr = Boolean(res?.data?.attach_errors?.length);
       onNotice(
@@ -398,6 +422,17 @@ export function FlowProductionPanel({
           <button className="btn sm" disabled={busy !== null} onClick={() => void saveFlowProjectUrl()}>
             <Check size={12} /> {busy === "flow-url" ? "Saving..." : "Save URL"}
           </button>
+          <select
+            className="input"
+            style={{ width: 215, height: 30, fontSize: 11.5 }}
+            title="Choose whether Google Flow generates silent clips (default) or subtle instrumental scene music"
+            value={flowAudioMode}
+            disabled={busy !== null}
+            onChange={(e) => void updateFlowAudioMode(e.target.value as "silent_flow" | "flow_scene_music")}
+          >
+            <option value="silent_flow">Flow Audio: Silent (default)</option>
+            <option value="flow_scene_music">Flow Audio: Scene Music (no vocals)</option>
+          </select>
           {flowUrlDraft.trim() && (
             <a className="btn sm" href={flowUrlDraft.trim()} target="_blank" rel="noreferrer">
               <ExternalLink size={12} /> Open URL

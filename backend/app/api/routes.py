@@ -1029,6 +1029,28 @@ def update_setting(key: str, payload: SettingUpdateIn, db: Session = Depends(get
     return {"key": key, "value": row.value}
 
 
+class ReverseGate1AliasIn(BaseModel):
+    reason: str = ""
+    clear_scenes: bool = True
+
+
+@router.post("/projects/{project_id}/gate1/reverse-and-reset")
+def reverse_gate1_project_alias(
+    project_id: int,
+    payload: ReverseGate1AliasIn | None = None,
+    db: Session = Depends(get_db),
+):
+    """Exact alias for POST /api/packets/projects/{project_id}/gate1/reverse-and-reset."""
+    from app.api.packet_routes import ReverseGate1In, reverse_gate1_endpoint
+
+    body = payload or ReverseGate1AliasIn()
+    return reverse_gate1_endpoint(
+        project_id,
+        ReverseGate1In(reason=body.reason, clear_scenes=body.clear_scenes),
+        db,
+    )
+
+
 @router.get("/workflow/meta")
 def workflow_meta():
     return {

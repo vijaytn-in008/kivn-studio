@@ -96,6 +96,12 @@ def _ensure_phase2_columns(target_engine: Engine) -> None:
         mt_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(music_library_tracks)").fetchall()}
         if mt_cols and "track_role" not in mt_cols:
             conn.exec_driver_sql("ALTER TABLE music_library_tracks ADD COLUMN track_role VARCHAR(40) DEFAULT 'primary_bed'")
+        pp_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(production_packets)").fetchall()}
+        if pp_cols:
+            if "music_direction_json" not in pp_cols:
+                conn.exec_driver_sql("ALTER TABLE production_packets ADD COLUMN music_direction_json TEXT DEFAULT '{}'")
+            if "packet_history_json" not in pp_cols:
+                conn.exec_driver_sql("ALTER TABLE production_packets ADD COLUMN packet_history_json TEXT DEFAULT '[]'")
 
 
 def init_db(target_engine: Engine | None = None) -> None:

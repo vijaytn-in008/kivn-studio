@@ -152,10 +152,11 @@ def test_calkith_brain_seed_editorial_kit_budget_routing_voice_and_strict_isolat
     assert cal_data["ai_routing"]["video"]["primary"] == "google_flow"
     assert cal_data["ai_routing"]["music"]["primary"] == "google_flow_music"
 
-    # 3. 4-6 Clip / 48-Credit Budget + ChatGPT Thumbnail Engine + Total Duration Defaults
+    # 3. 4-6 Clip / 48-Credit Budget + ChatGPT Thumbnail Engine + Total Duration Defaults + Flow Model
     assert cal_data["production_budget"] == {
         "min_scenes": 4,
         "max_scenes": 6,
+        "flow_model": "veo_3_1_lite",
         "credits_per_flow_clip": 10,
         "max_flow_credits": 48,
         "thumbnail_engine": "chatgpt",

@@ -466,20 +466,38 @@ class FFmpegVideoEditor(BaseVideoEditor):
                     if fade_in_d > 0.05:
                         mus_chain += f",afade=t=in:st=0:d={fade_in_d:.2f}"
                     mus_chain += f",afade=t=out:st={fade_st:.2f}:d={fade_d:.2f}"
-                # Per-scene dynamic volume keyframes for SUDDEN_HIT / ELEVATE_SWELL / SUBTLE_BED / MUTE_DROP
+                # Smooth per-scene dynamic volume ramps (zero abrupt click/pop jumps)
                 for env_seg in (getattr(req, "music_envelope_segments", None) or []):
                     es = max(0.0, float(env_seg.get("start_sec") or 0.0))
                     ee = max(es + 0.05, float(env_seg.get("end_sec") or (es + 1.0)))
                     mode = str(env_seg.get("mode") or "REDUCE").upper()
                     cue = str(env_seg.get("music_cue") or "").upper()
                     if mode == "SWELL" or cue in ("SUDDEN_HIT", "ELEVATE_SWELL"):
-                        # Lift -20 dB bed up to ~-10.5 dB punch (+9.5 dB ~= 2.98x linear)
-                        mus_chain += f",volume=2.98:enable='between(t,{es:.2f},{ee:.2f})'"
+                        # Smooth 200ms ramp from 1.0x (-20 dB bed) up to 2.98x (~-10.5 dB) and back
+                        ramp = min(0.20, max(0.05, (ee - es) * 0.25))
+                        r_in = es + ramp
+                        r_out = max(r_in, ee - ramp)
+                        expr = (
+                            f"if(lt(t,{es:.2f}),1,"
+                            f"if(lt(t,{r_in:.2f}),1+1.98*(t-{es:.2f})/{ramp:.2f},"
+                            f"if(lt(t,{r_out:.2f}),2.98,"
+                            f"if(lt(t,{ee:.2f}),2.98-1.98*(t-{r_out:.2f})/{ramp:.2f},1))))"
+                        )
+                        mus_chain += f",volume='{expr}':eval=frame"
                     elif mode in ("MUTE_DROP", "DROP_SILENT") or cue == "MUTE_DROP":
-                        # Dip cleanly to -30 dB (0.35s dramatic reset before corrected rep)
+                        # Smooth 80ms dip to -30 dB (0.31x) and smooth return — zero click artifacts
                         drop_len = float(env_seg.get("mute_drop_sec") or 0.35)
-                        de = min(ee, es + max(0.15, drop_len))
-                        mus_chain += f",volume=0.31:enable='between(t,{es:.2f},{de:.2f})'"
+                        de = min(ee, es + max(0.18, drop_len))
+                        ramp = min(0.08, max(0.03, (de - es) * 0.25))
+                        r_in = es + ramp
+                        r_out = max(r_in, de - ramp)
+                        expr = (
+                            f"if(lt(t,{es:.2f}),1,"
+                            f"if(lt(t,{r_in:.2f}),1-0.69*(t-{es:.2f})/{ramp:.2f},"
+                            f"if(lt(t,{r_out:.2f}),0.31,"
+                            f"if(lt(t,{de:.2f}),0.31+0.69*(t-{r_out:.2f})/{ramp:.2f},1))))"
+                        )
+                        mus_chain += f",volume='{expr}':eval=frame"
                 if req.use_sidechain_ducking:
                     filter_parts.append("[voraw]asplit=2[vo_sc][vo_mix]")
                     filter_parts.append(f"{mus_chain}[mubed]")
@@ -503,11 +521,25 @@ class FFmpegVideoEditor(BaseVideoEditor):
                 filter_parts.append(f"{mix_tail},apad[aout]")
                 audio_map = "[aout]"
             elif vo_idx is not None:
-                if req.normalize_audio:
-                    vo_chain = f"[{vo_idx}:a:0]loudnorm=I=-14:TP=-1.5:LRA=11,volume={req.voiceover_volume:.2f}"
+                if req.keep_clip_audio:
+                    # Duck embedded Flow scene music cleanly under Kokoro narration (zero clashing 2nd music track)
+                    filter_parts.append(f"[{vo_idx}:a:0]volume={req.voiceover_volume:.2f}[voraw]")
+                    filter_parts.append("[0:a:0]volume=-16dB[clipmu]")
+                    if req.use_sidechain_ducking:
+                        filter_parts.append("[voraw]asplit=2[vo_sc][vo_mix]")
+                        filter_parts.append("[clipmu][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=30:release=300:makeup=1[clipduck]")
+                        mix_tail = "[vo_mix][clipduck]amix=inputs=2:duration=first:normalize=0:dropout_transition=0"
+                    else:
+                        mix_tail = "[voraw][clipmu]amix=inputs=2:duration=first:normalize=0:dropout_transition=2"
+                    if req.normalize_audio:
+                        mix_tail += ",loudnorm=I=-14:TP=-1.5:LRA=11"
+                    filter_parts.append(f"{mix_tail},apad[aout]")
                 else:
-                    vo_chain = f"[{vo_idx}:a:0]volume={req.voiceover_volume:.2f}"
-                filter_parts.append(f"{vo_chain},apad[aout]")
+                    if req.normalize_audio:
+                        vo_chain = f"[{vo_idx}:a:0]loudnorm=I=-14:TP=-1.5:LRA=11,volume={req.voiceover_volume:.2f}"
+                    else:
+                        vo_chain = f"[{vo_idx}:a:0]volume={req.voiceover_volume:.2f}"
+                    filter_parts.append(f"{vo_chain},apad[aout]")
                 audio_map = "[aout]"
             elif mus_idx is not None:
                 filter_parts.append("[0:a:0]volume=1.0[base]")

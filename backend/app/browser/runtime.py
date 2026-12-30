@@ -73,6 +73,7 @@ class BrowserRuntime:
         self._last_error: str | None = None
         self._launched_at: datetime | None = None
         self._hooked_page_ids: set[int] = set()
+        self._native_downloads_enabled: bool = False
 
     def _run(self, fn, *args, timeout: float = 90.0, **kwargs) -> Any:
         future: Future = self._executor.submit(fn, *args, **kwargs)
@@ -248,12 +249,47 @@ class BrowserRuntime:
 
         self._context.set_default_timeout(settings.browser_default_timeout_ms)
         self._hooked_page_ids.clear()
-        try:
-            self._context.on("page", self._hook_page_downloads)
-            for existing_page in self._context.pages:
-                self._hook_page_downloads(existing_page)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Download listener hook failed: %s", exc)
+        self._native_downloads_enabled = False
+        if not headless:
+            # Override Playwright's forced UUID download naming (allowAndName -> allow)
+            # so Chromium saves real human filenames & extensions (e.g. Focus Forward.wav, clip.mp4)
+            # straight into ~/Downloads (or configured watch folder) and opens them normally on click.
+            try:
+                dl_folder = Path.home() / "Downloads"
+                try:
+                    _db = app_db.SessionLocal()
+                    try:
+                        from app.inbox_service import get_downloads_watch_config
+                        wcfg = get_downloads_watch_config(_db)
+                        cand_dir = Path(str(wcfg.get("folder_path") or "")).expanduser()
+                        if str(cand_dir) and cand_dir.exists() and cand_dir.is_dir():
+                            dl_folder = cand_dir
+                    finally:
+                        _db.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                dl_folder.mkdir(parents=True, exist_ok=True)
+                target_page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                cdp = self._context.new_cdp_session(target_page)
+                cdp.send(
+                    "Browser.setDownloadBehavior",
+                    {
+                        "behavior": "allow",
+                        "downloadPath": str(dl_folder.resolve()),
+                        "eventsEnabled": False,
+                    },
+                )
+                self._native_downloads_enabled = True
+                logger.info("Configured native Chromium downloads → %s (real filenames, no UUIDs)", dl_folder)
+            except Exception as cdp_exc:  # noqa: BLE001
+                logger.warning("CDP Browser.setDownloadBehavior fallback to Playwright capture: %s", cdp_exc)
+        if not self._native_downloads_enabled:
+            try:
+                self._context.on("page", self._hook_page_downloads)
+                for existing_page in self._context.pages:
+                    self._hook_page_downloads(existing_page)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Download listener hook failed: %s", exc)
         self._active_account_key = account.account_key
         self._active_profile_dir = target_profile
         self._launched_at = _utcnow()

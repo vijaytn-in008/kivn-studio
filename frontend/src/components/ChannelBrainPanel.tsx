@@ -641,7 +641,29 @@ export function ChannelBrainPanel({
                 <input className="input" type="number" value={budget.max_scenes ?? 6} onChange={(e) => setBrain({ ...brain, production_budget: { ...budget, max_scenes: Number(e.target.value) || 6 } })} />
               </label>
               <label className="session-card" style={{ gap: 4 }}>
-                <span className="muted" style={{ fontSize: 11 }}>Credits / Flow Clip</span>
+                <span className="muted" style={{ fontSize: 11 }}>Flow Video Model (Credit Billing)</span>
+                <select
+                  className="input"
+                  value={budget.flow_model || "veo_3_1_lite"}
+                  onChange={(e) => {
+                    const nextModel = e.target.value;
+                    setBrain({
+                      ...brain,
+                      production_budget: {
+                        ...budget,
+                        flow_model: nextModel,
+                        credits_per_flow_clip: nextModel === "omni_1_2_720p" ? 18 : nextModel === "omni_1_2_360p" ? 6 : 10,
+                      },
+                    });
+                  }}
+                >
+                  <option value="omni_1_2_720p">Omni 1.2 · 720p HQ (3 cr/sec · 8s=24 cr)</option>
+                  <option value="omni_1_2_360p">Omni 1.2 · 360p Draft (1 cr/sec)</option>
+                  <option value="veo_3_1_lite">Veo 3.1 Lite · 720p (10 cr/clip flat)</option>
+                </select>
+              </label>
+              <label className="session-card" style={{ gap: 4 }}>
+                <span className="muted" style={{ fontSize: 11 }}>Credits / Flow Clip (flat mode)</span>
                 <input className="input" type="number" value={budget.credits_per_flow_clip ?? 10} onChange={(e) => setBrain({ ...brain, production_budget: { ...budget, credits_per_flow_clip: Number(e.target.value) || 10 } })} />
               </label>
               <label className="session-card" style={{ gap: 4 }}>
@@ -1383,6 +1405,11 @@ export function ChannelBrainPanel({
             }}
             onNotice={onNotice}
           />
+          <details className="session-card" style={{ padding: "10px 14px" }}>
+            <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 600, color: "var(--silver)" }}>
+              Legacy / Manual Research Tools (Quick Runner &amp; Benchmark Teardown Forms)
+            </summary>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
           <ChannelResearchRunner
             channelId={channelId}
             onAfterSave={async () => {
@@ -1818,6 +1845,8 @@ export function ChannelBrainPanel({
               </div>
             );
           })}
+            </div>
+          </details>
         </div>
       )}
 
@@ -1991,20 +2020,78 @@ export function ChannelBrainPanel({
                     </div>
                     <div className="muted mono" style={{ fontSize: 10.5 }}>{pr.preset_key} • ~{pr.duration_sec}s • {pr.bpm} BPM</div>
                     <div className="secondary" style={{ fontSize: 11 }}>{pr.prompt}</div>
-                    <div className="btn-row">
+                    <div className="btn-row" style={{ flexWrap: "wrap" }}>
+                      <button
+                        className="btn primary sm"
+                        disabled={busy !== null}
+                        onClick={async () => {
+                          setBusy(`mgen-${pr.preset_key}`);
+                          try {
+                            const res = await apiSend<any>(`/api/brain/channels/${channelId}/music-presets/generate`, "POST", {
+                              prompt_text: pr.prompt,
+                              title: pr.title,
+                              mood: pr.mood,
+                              bpm: pr.bpm,
+                              track_role: pr.track_role,
+                            });
+                            onNotice("ok", res.message);
+                          } catch (err) {
+                            onNotice("error", err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setBusy(null);
+                          }
+                        }}
+                      >
+                        <Play size={11} /> {busy === `mgen-${pr.preset_key}` ? "Opening…" : "Generate in Flow Music"}
+                      </button>
+                      <label className="btn sm" style={{ cursor: "pointer" }}>
+                        <Upload size={11} /> {busy === `mup-${pr.preset_key}` ? "Saving…" : "Upload Audio"}
+                        <input
+                          type="file"
+                          hidden
+                          accept=".wav,.mp3,.m4a,.ogg,.flac,.aac"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = "";
+                            if (!f) return;
+                            setBusy(`mup-${pr.preset_key}`);
+                            try {
+                              const fd = new FormData();
+                              fd.append("file", f);
+                              fd.append("title", pr.title);
+                              fd.append("mood", pr.mood || "");
+                              fd.append("bpm", String(pr.bpm || ""));
+                              fd.append("track_role", pr.track_role || "primary_bed");
+                              fd.append("prompt", pr.prompt || "");
+                              const res = await fetch(`/api/brain/channels/${channelId}/music-tracks/upload`, {
+                                method: "POST",
+                                body: fd,
+                              });
+                              if (!res.ok) throw new Error(await res.text());
+                              const data = await res.json();
+                              onNotice("ok", `Saved '${data.title}' (${data.duration_sec}s) inside Music Library!`);
+                              await loadBrain();
+                            } catch (err) {
+                              onNotice("error", err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setBusy(null);
+                            }
+                          }}
+                        />
+                      </label>
                       <button
                         className="btn ghost sm"
                         onClick={async () => {
                           try {
                             await navigator.clipboard.writeText(pr.prompt);
-                            onNotice("ok", `Copied '${pr.preset_key}' Google Flow Music prompt.`);
+                            onNotice("ok", `Copied '${pr.preset_key}' prompt.`);
                           } catch { /* ignore */ }
                         }}
                       >
-                        <Copy size={11} /> Copy Prompt
+                        <Copy size={11} /> Copy
                       </button>
                       <button
-                        className="btn sm"
+                        className="btn ghost sm"
                         onClick={() => {
                           setMusTitle(pr.title);
                           setMusMood(pr.mood);
@@ -2014,7 +2101,7 @@ export function ChannelBrainPanel({
                           onNotice("info", `Loaded '${pr.preset_key}' into form below.`);
                         }}
                       >
-                        Use in Form
+                        Form
                       </button>
                     </div>
                   </div>
@@ -2062,16 +2149,23 @@ export function ChannelBrainPanel({
             {(brain.music_library || []).length > 0 && (
               <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
                 {(brain.music_library || []).map((t: any) => (
-                  <div key={t.id} className="session-card" style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
-                    <div>
-                      <strong>{t.title}</strong>{" "}
-                      <span className={`badge ${t.track_role === "elevation_stinger" ? "info" : "ok"}`}>{t.track_role || "primary_bed"}</span>{" "}
-                      <span className="badge info">{t.mood}</span> {t.bpm && <span className="badge tabular">{t.bpm} BPM</span>}
-                      <div className="muted" style={{ fontSize: 11 }}>{t.plan_note}</div>
+                  <div key={t.id} className="session-card" style={{ gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                      <div>
+                        <strong>{t.title}</strong>{" "}
+                        <span className={`badge ${t.track_role === "elevation_stinger" ? "info" : "ok"}`}>{t.track_role || "primary_bed"}</span>{" "}
+                        <span className="badge info">{t.mood}</span>{" "}
+                        {t.bpm && <span className="badge tabular">{t.bpm} BPM</span>}{" "}
+                        {t.duration_sec > 0 && <span className="badge tabular">{t.duration_sec}s</span>}
+                        <div className="muted" style={{ fontSize: 11 }}>{t.plan_note}</div>
+                      </div>
+                      <button className="btn danger sm" onClick={async () => { await apiSend(`/api/brain/music-tracks/${t.id}`, "DELETE"); await loadBrain(); }}>
+                        <Trash2 size={11} />
+                      </button>
                     </div>
-                    <button className="btn danger sm" onClick={async () => { await apiSend(`/api/brain/music-tracks/${t.id}`, "DELETE"); await loadBrain(); }}>
-                      <Trash2 size={11} />
-                    </button>
+                    {t.file_path && (
+                      <audio controls src={`/api/brain/music-tracks/${t.id}/file`} style={{ width: "100%", height: 32 }} />
+                    )}
                   </div>
                 ))}
               </div>

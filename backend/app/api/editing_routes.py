@@ -1730,23 +1730,33 @@ def auto_assemble_from_timing(
             }
         )
 
+    from app.api.flow_routes import get_flow_audio_mode
     from app.models import MusicLibraryTrack
 
-    stinger_row = (
-        db.query(MusicLibraryTrack)
-        .filter_by(channel_id=project.channel_id, track_role="elevation_stinger", approved=True)
-        .order_by(MusicLibraryTrack.id.desc())
-        .first()
-    )
-    stinger_path = (
-        (settings.data_dir / stinger_row.file_path).resolve()
-        if (stinger_row and stinger_row.file_path and (settings.data_dir / stinger_row.file_path).resolve().exists())
-        else None
-    )
+    flow_audio_mode = get_flow_audio_mode(db, project_id)
+    use_flow_scene_music = flow_audio_mode == "flow_scene_music"
+
+    stinger_path = None
+    if not use_flow_scene_music:
+        stinger_row = (
+            db.query(MusicLibraryTrack)
+            .filter_by(channel_id=project.channel_id, track_role="elevation_stinger", approved=True)
+            .order_by(MusicLibraryTrack.id.desc())
+            .first()
+        )
+        stinger_path = (
+            (settings.data_dir / stinger_row.file_path).resolve()
+            if (stinger_row and stinger_row.file_path and (settings.data_dir / stinger_row.file_path).resolve().exists())
+            else None
+        )
 
     vo_rel = timing_data.get("voiceover_master_path") or tl.get("voiceover_path")
     vo_path = (settings.data_dir / vo_rel).resolve() if vo_rel else None
-    mus_path = (settings.data_dir / tl["music_path"]).resolve() if tl.get("music_path") else None
+    mus_path = (
+        None
+        if use_flow_scene_music
+        else ((settings.data_dir / tl["music_path"]).resolve() if tl.get("music_path") else None)
+    )
 
     # Shorts start immediately on frame 1 (zero intro cards, zero archived placeholders)
     branding = _find_approved_branding(db, project.channel_id)
@@ -1776,11 +1786,12 @@ def auto_assemble_from_timing(
             intro_path=None,
             outro_path=outro_path,
             transition_fade_sec=cut_sec,
+            keep_clip_audio=use_flow_scene_music,
             normalize_audio=True,
             use_sidechain_ducking=True,
             music_fade_in_sec=fade_in_sec,
             music_fade_out_sec=fade_out_sec,
-            music_envelope_segments=music_envelope_segments,
+            music_envelope_segments=[] if use_flow_scene_music else music_envelope_segments,
             elevation_stinger_path=stinger_path,
             elevation_stinger_start_sec=stinger_start_sec,
             style_grade=style_grade,

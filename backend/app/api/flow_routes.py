@@ -77,6 +77,40 @@ def _estimate_speech_stats(scene: Scene) -> dict[str, object]:
     }
 
 
+FLOW_AUDIO_MODES = ("silent_flow", "flow_scene_music")
+
+_SCENE_MUSIC_CUE_PROMPTS = {
+    "SUDDEN_HIT": "sharp percussive opening beat hit to grab attention, zero vocals.",
+    "SUBTLE_BED": "subtle low-volume muted drum pulse, calm spacious background, zero vocals.",
+    "MUTE_DROP": "brief quiet pause then soft minimal beat, zero vocals.",
+    "ELEVATE_SWELL": "confident uplifting instrumental beat swell, zero vocals.",
+}
+
+
+def get_flow_audio_mode(db: Session, project_id: int) -> str:
+    row = db.query(AppSetting).filter_by(key=f"flow_audio_mode:{project_id}").first()
+    if row and isinstance(row.value, dict):
+        mode = str(row.value.get("mode") or "silent_flow").strip().lower()
+        if mode in FLOW_AUDIO_MODES:
+            return mode
+    return "silent_flow"
+
+
+def set_flow_audio_mode(db: Session, project_id: int, mode: str) -> str:
+    cleaned = (mode or "silent_flow").strip().lower()
+    if cleaned not in FLOW_AUDIO_MODES:
+        raise HTTPException(status_code=400, detail=f"flow_audio_mode must be one of {FLOW_AUDIO_MODES}")
+    key = f"flow_audio_mode:{project_id}"
+    row = db.query(AppSetting).filter_by(key=key).first()
+    if not row:
+        row = AppSetting(key=key, value={"mode": cleaned}, description=f"Google Flow audio mode for project #{project_id}")
+        db.add(row)
+    else:
+        row.value = {"mode": cleaned}
+    db.flush()
+    return cleaned
+
+
 def _build_full_flow_prompt(
     scene: Scene,
     *,
@@ -85,119 +119,113 @@ def _build_full_flow_prompt(
     emotion_cues: str = "",
     props_instructions: str = "",
     packet_scene: dict[str, Any] | None = None,
+    use_external_tts: bool = True,
+    flow_audio_mode: str = "silent_flow",
 ) -> str:
-    """Single source of truth for complete copy/paste & Prepare-in-Flow scene prompt.
+    """Clean, compact (~90-140 word) Google Flow prompt compiler with zero contradictory/pink-elephant clutter.
 
-    Always sanitizes prompts (zero #HEX, zero 2H/6B/HB/4B tokens, zero border words).
-    When Kokoro Audio-First (`timing.json`) drives timing, strips spoken dialogue/voice cues.
+    Permanent No-Speech Lock: Whenever a channel uses Kokoro / external TTS (`use_external_tts=True`),
+    NEVER injects `Voice & Vocals:` or `Spoken dialogue:` even if `timing.json` is absent.
     """
-    from app.brain_service import sanitize_ai_visual_prompt
+    from app.brain_service import build_orbital_camera_instruction, sanitize_ai_visual_prompt
 
     base_visual = (scene.flow_prompt or scene.subject or "").strip()
     if not base_visual:
         return ""
     import re as _re
-    silent_mode = timing_data is not None
-    if silent_mode:
-        # Strip any inline dialogue or vocal lines when Kokoro narrates
-        base_visual = _re.sub(r"(?im)^.*(?:spoken dialogue|voice\s*&\s*vocals|voiceover).*$", "", base_visual).strip()
 
-    stats = _estimate_speech_stats(scene)
+    # Strip any legacy spoken-dialogue / voiceover / pink-elephant header lines baked into scene.flow_prompt
+    base_visual = _re.sub(
+        r"(?im)^.*(?:spoken dialogue|voice\s*&\s*vocals|voiceover|forbidden movements?|avoid:).*$",
+        "",
+        base_visual,
+    ).strip()
+
     aspect = "16:9 widescreen" if video_format == "long" else "9:16 vertical"
     target_sec = float(scene.duration_sec or 5.0)
     if timing_data:
         t_sc = next((x for x in (timing_data.get("scenes") or []) if int(x.get("scene_number") or 0) == scene.scene_number), None)
         if t_sc and t_sc.get("duration_ms"):
             target_sec = round(float(t_sc["duration_ms"]) / 1000.0, 2)
-    rec_flow = 8 if target_sec > 5.0 else 4
-
-    parts = [base_visual]
-    parts.append(
-        f"Duration & Framing: {target_sec:g}s {aspect} clip (Flow setting: {rec_flow if silent_mode else stats['recommended_flow_sec']}s)."
-    )
+    clip_sec = int(round(max(2.0, min(10.0, target_sec))))
 
     ps = packet_scene or {}
-    # Cinematic Orbital Camera System block
-    if ps.get("camera_start_angle") or ps.get("camera_movement") or ps.get("camera_end_angle"):
-        from app.brain_service import build_orbital_camera_instruction
+    parts: list[str] = [base_visual.rstrip(".") + "."]
 
-        parts.append(
-            "Camera Direction: "
-            + build_orbital_camera_instruction(
-                start_angle=str(ps.get("camera_start_angle") or ps.get("camera_angle") or "side_profile_right"),
-                movement=str(ps.get("camera_movement") or "locked_static"),
-                end_angle=str(ps.get("camera_end_angle") or ps.get("camera_start_angle") or "side_profile_right"),
-                speed=str(ps.get("camera_speed") or "very_slow_steady"),
-            )
+    # b) Compact positive grounding anchor (only when not already mentioned in visual_prompt)
+    low_base = base_visual.lower()
+    anchor_bits: list[str] = []
+    glued = str(ps.get("glued_contact_points") or "").strip()
+    if glued and glued.lower()[:18] not in low_base:
+        anchor_bits.append(glued.rstrip("."))
+    env_txt = str(ps.get("scene_environment") or ps.get("environment") or "").strip()
+    if env_txt and env_txt.lower()[:16] not in low_base:
+        anchor_bits.append(env_txt.rstrip("."))
+    if (props_instructions or "").strip() and props_instructions.strip().lower()[:18] not in low_base:
+        anchor_bits.append(props_instructions.strip().rstrip("."))
+    if anchor_bits:
+        parts.append(". ".join(anchor_bits[:2]) + ".")
+
+    # c) Concise positive camera sentence (locked static never mentions gimbal/shaky/whip)
+    cam_start = str(ps.get("camera_start_angle") or ps.get("camera_angle") or scene.camera_angle or "side_profile_right")
+    cam_move = str(ps.get("camera_movement") or "locked_static")
+    cam_end = str(ps.get("camera_end_angle") or cam_start)
+    parts.append(
+        build_orbital_camera_instruction(
+            start_angle=cam_start,
+            movement=cam_move,
+            end_angle=cam_end,
+            speed=str(ps.get("camera_speed") or "very_slow_steady"),
         )
+    )
 
-    bio_blocks = [
-        ("Exercise", ps.get("exercise_name")),
-        ("Body Orientation", ps.get("body_orientation")),
-        ("Head & Neck", ps.get("head_and_neck_placement")),
-        ("Arms & Hands", ps.get("arms_and_hands_placement")),
-        ("Legs & Feet", ps.get("legs_and_feet_placement")),
-        ("Glued Contact Points", ps.get("glued_contact_points")),
-        ("Forbidden Movements", ps.get("forbidden_movements")),
-        ("Start -> Motion -> End", ps.get("start_motion_end")),
-        ("Sketch Art Cue", ps.get("sketch_art_cue")),
-    ]
-    for lbl, val in bio_blocks:
-        if val and str(val).strip():
-            parts.append(f"{lbl}: {str(val).strip()}")
-
-    # Optional Secondary Drawing Subject Anti-Ugly Guardrail
+    # d) Short face-only emotion clause + optional concise secondary_subject line
+    em_clean = (emotion_cues or "").strip().rstrip(".")
+    if em_clean and em_clean.lower()[:16] not in low_base:
+        parts.append(em_clean + ".")
     sec_subj = ps.get("secondary_subject")
     if isinstance(sec_subj, dict) and str(sec_subj.get("type") or "none").lower() != "none":
-        from app.brain_service import SECONDARY_SUBJECT_ANTI_UGLY_GUARDRAIL
+        s_type = str(sec_subj.get("type") or "").replace("_", " ").strip()
+        s_desc = str(sec_subj.get("description") or "minimal comparison line drawing").strip().rstrip(".")
+        s_place = str(sec_subj.get("placement") or "").strip().rstrip(".")
+        sec_line = f"Clean minimalist {s_type}: {s_desc}"
+        if s_place:
+            sec_line += f" in {s_place}"
+        parts.append(sec_line + ".")
 
-        s_type = str(sec_subj.get("type") or "").replace("_", " ")
-        s_desc = str(sec_subj.get("description") or "").strip()
-        s_place = str(sec_subj.get("placement") or "").strip()
-        parts.append(
-            f"Secondary Visual Element ({s_type}): {s_desc or 'clean comparison diagram'}"
-            + (f" — Placement: {s_place}." if s_place else ".")
-            + f" {SECONDARY_SUBJECT_ANTI_UGLY_GUARDRAIL}"
+    # e) Single clean closing line matching exact Flow clip duration + audio mode
+    mode = (flow_audio_mode or "silent_flow").strip().lower()
+    if mode == "flow_scene_music" and use_external_tts:
+        cue_key = str(ps.get("music_cue") or "SUBTLE_BED").upper().strip()
+        cue_desc = _SCENE_MUSIC_CUE_PROMPTS.get(cue_key, _SCENE_MUSIC_CUE_PROMPTS["SUBTLE_BED"])
+        closing = (
+            f"{aspect.capitalize()}, {clip_sec}s clip, monochrome charcoal and graphite pencil sketch on seamless "
+            f"warm off-white sketchbook paper, clean blank margins. Closed mouth, zero speech, no vocals. "
+            f"Instrumental only for {clip_sec}s: {cue_desc}"
         )
-
-    lighting_cue = (
-        (scene.lighting or "").strip()
-        or "Flat shadowless warm off-white sketchbook paper, monochrome fine light graphite lines and deep charcoal ink."
-    )
-    if lighting_cue.lower() not in base_visual.lower():
-        parts.append(f"Lighting: {lighting_cue}")
-
-    if (emotion_cues or "").strip():
-        parts.append(f"Character Expression: {emotion_cues.strip()}")
-
-    if (props_instructions or "").strip():
-        parts.append(f"Scene Props & Grounding: {props_instructions.strip()}")
-
-    if silent_mode:
-        parts.append(
-            "Audio Rule (Kokoro Audio-First Drives Timing): completely silent animation, no speech, no lip movement, no spoken dialogue or background music."
+    elif use_external_tts:
+        closing = (
+            f"{aspect.capitalize()}, {clip_sec}s clip, monochrome charcoal and graphite pencil sketch on seamless "
+            "warm off-white sketchbook paper, clean blank margins. Silent animation, closed mouth, zero speech, no music."
         )
     else:
-        narration = (scene.narration_segment or "").strip()
-        if narration:
-            voice_cue = (
-                "Warm, calm, patient English coaching voiceover, clear neutral pronunciation, steady pacing to finish cleanly "
-                f"within {target_sec:g}s, no hype or shouting, clean studio microphone sound, no loud music."
-            )
-            parts.append(f"Voice & Vocals: {voice_cue}")
-            parts.append(f'Spoken dialogue: "{narration}"')
-        else:
-            parts.append("Audio: Natural quiet room ambience, no spoken dialogue or background music.")
-
-    if (scene.negative_prompt or "").strip():
-        parts.append(f"Avoid: {scene.negative_prompt.strip()}")
-    return sanitize_ai_visual_prompt("\n".join(parts), append_negatives=True)
+        closing = (
+            f"{aspect.capitalize()}, {clip_sec}s clip, monochrome charcoal and graphite pencil sketch on seamless "
+            "warm off-white sketchbook paper, clean blank margins."
+        )
+    parts.append(closing)
+    return sanitize_ai_visual_prompt(" ".join(parts), append_negatives=False)
 
 
 class SubmitSceneIn(BaseModel):
     account_key: str | None = None
     flow_project_url: str | None = None
     extra_reference_asset_ids: list[str] = []
+    flow_audio_mode: str | None = None
+
+
+class FlowAudioModeIn(BaseModel):
+    flow_audio_mode: str = "silent_flow"
 
 
 class FlowProjectUrlIn(BaseModel):
@@ -341,6 +369,8 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
         )
         _prop_instr = format_props_flow_instructions(_brain, _prop_keys, is_calkith=_is_cal) if _pkt else ""
         stats = _estimate_speech_stats(sc)
+        flow_audio_mode_val = get_flow_audio_mode(db, project.id)
+        use_ext_tts = bool(_brain.voice_kit) or timing_data is not None
         full_prompt = _build_full_flow_prompt(
             sc,
             video_format=project.format,
@@ -348,6 +378,8 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
             emotion_cues=_em_cues,
             props_instructions=_prop_instr,
             packet_scene=_msc,
+            use_external_tts=use_ext_tts,
+            flow_audio_mode=flow_audio_mode_val,
         )
         items.append(
             {
@@ -413,6 +445,7 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
         "project_id": project.id,
         "project_stage": project.stage,
         "flow_project_url": flow_project_url,
+        "flow_audio_mode": get_flow_audio_mode(db, project.id),
         "available_references": available_references,
         "total_scenes": len(items),
         "verified_scenes": verified_scenes,
@@ -510,6 +543,12 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
     )
     prop_instr = format_props_flow_instructions(brain, prop_keys, is_calkith=is_cal) if (brain and pkt) else ""
 
+    chosen_audio_mode = (
+        payload.flow_audio_mode.strip().lower()
+        if payload.flow_audio_mode and payload.flow_audio_mode.strip()
+        else get_flow_audio_mode(db, scene.project_id)
+    )
+    use_ext_tts = bool(brain and brain.voice_kit) or timing_data is not None
     prompt_text = _build_full_flow_prompt(
         scene,
         video_format=project.format if project else "short",
@@ -517,6 +556,8 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
         emotion_cues=em_cues,
         props_instructions=prop_instr,
         packet_scene=matched_sc,
+        use_external_tts=use_ext_tts,
+        flow_audio_mode=chosen_audio_mode,
     )
     if not prompt_text:
         raise HTTPException(status_code=400, detail="Scene has no Flow prompt yet. Complete Visual Direction first.")
@@ -1075,6 +1116,15 @@ def save_project_flow_url(project_id: int, payload: FlowProjectUrlIn, db: Sessio
     saved = _set_flow_project_url(db, project_id, payload.flow_project_url)
     db.commit()
     return {"project_id": project_id, "flow_project_url": saved}
+
+
+@router.put("/projects/{project_id}/flow-audio-mode")
+def save_project_flow_audio_mode(project_id: int, payload: FlowAudioModeIn, db: Session = Depends(get_db)):
+    if not db.query(Project).filter_by(id=project_id).first():
+        raise HTTPException(status_code=404, detail="Project not found.")
+    saved = set_flow_audio_mode(db, project_id, payload.flow_audio_mode)
+    db.commit()
+    return {"project_id": project_id, "flow_audio_mode": saved}
 
 
 @router.get("/downloads-config")

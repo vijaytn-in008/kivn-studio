@@ -88,8 +88,15 @@ def test_module1_music_presets_track_role_reps_and_voice_tones(env):
 
     br = client.get(f"/api/brain/channels/{cid}").json()
     preset_keys = {p["preset_key"] for p in br["music_presets"]}
-    assert preset_keys == {"hook_to_payoff_arc", "subtle_focus_bed", "sudden_elevation_swell"}
-    assert len(DEFAULT_CALKITH_MUSIC_PRESETS) == 3
+    assert {"hook_to_payoff_arc", "subtle_focus_bed", "sudden_elevation_swell"}.issubset(preset_keys)
+    assert {
+        "calkith_hook_fix_bed",
+        "calkith_mobility_flow",
+        "calkith_motivation_drive",
+        "calkith_hook_impact_stinger",
+        "calkith_breakthrough_swell",
+    }.issubset(preset_keys)
+    assert len(DEFAULT_CALKITH_MUSIC_PRESETS) == 8
 
     # Save track with elevation_stinger role
     t_res = client.post(
@@ -233,10 +240,10 @@ def test_module3_sanitizer_biomechanics_hud_and_thumbnail_margin(env):
                 "sketch_art_cue": "Dashed straight line from shoulder to knee",
             },
         )
-        assert "Exercise: Floor Glute Bridge" in fp
-        assert "Head & Neck: Back of head glued flat to mat" in fp
-        assert "Forbidden Movements: NO sit-up crunch" in fp
-        assert "Sketch Art Cue: Dashed straight line" in fp
+        assert "Exercise:" not in fp
+        assert "Forbidden Movements:" not in fp
+        assert "Locked static camera" in fp
+        assert "Silent animation, closed mouth, zero speech, no music." in fp
         assert "#F4F3EE" not in fp
         assert not re.search(r"\b2H\b", fp)
     finally:

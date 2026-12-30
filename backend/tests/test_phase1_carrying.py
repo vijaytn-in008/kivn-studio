@@ -296,9 +296,10 @@ def test_full_flow_prompt_and_speech_fit_warning(phase1_env):
     client = TestClient(app)
     q = client.get(f"/api/flow/projects/{proj.id}/queue").json()
     scene1 = q["scenes"][0]
-    assert "Duration & Framing: 4s" in scene1["full_prompt"]
-    assert "Voice & Vocals:" in scene1["full_prompt"]
-    assert "Spoken dialogue:" in scene1["full_prompt"]
+    assert "4s clip" in scene1["full_prompt"]
+    assert "Voice & Vocals:" not in scene1["full_prompt"]
+    assert "Spoken dialogue:" not in scene1["full_prompt"]
+    assert "zero speech" in scene1["full_prompt"].lower()
     assert scene1["speech_fits_scene"] is False
     assert scene1["recommended_flow_sec"] == 8
     assert "exceeds 4s clip" in scene1["fit_note"]
@@ -310,7 +311,7 @@ def test_full_flow_prompt_and_speech_fit_warning(phase1_env):
     )
     assert upd.status_code == 200
     assert upd.json()["speech_fits_scene"] is True
-    assert "Duration & Framing: 8s" in upd.json()["full_prompt"]
+    assert "8s clip" in upd.json()["full_prompt"]
 
 
 def test_silent_clip_detection_and_keep_clip_audio_render(tmp_path):
