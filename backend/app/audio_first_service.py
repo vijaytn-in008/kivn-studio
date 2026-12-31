@@ -1,8 +1,10 @@
 """Phase 4 — Strong Male Kokoro Audio-First Engine, Caching, Number/Abbrev Cleanup & timing.json."""
 from __future__ import annotations
 
+import array
 import hashlib
 import json
+import math
 import re
 import wave
 from datetime import datetime, timezone
@@ -17,17 +19,215 @@ from app.brain_service import get_or_seed_channel_brain
 from app.config import settings
 from app.models import AgentLog, EditingProject, ProductionPacket, Project, Scene
 
-BREATH_GAP_MS = 160  # tight 0.16s pause between scenes (zero dead air)
-MAX_AUTO_ADJUST_SPEED = 1.08
-MAX_OVERSHOOT_RATIO = 1.12  # <= 12% over target triggers gentle speed fit up to 1.08x
+BREATH_GAP_MS = 220
+MAX_AUTO_ADJUST_SPEED = 1.02  # strict cap: never rush Kokoro to cram a long line
+MAX_OVERSHOOT_RATIO = 1.06  # only tiny nudge up to 1.02x before warning OVER_NEEDS_TRIM
+BOUNDARY_FADE_MS = 20
 
 VOICE_TONE_PRESETS: dict[str, dict[str, float]] = {
-    "HOOK_PUNCH": {"speed": 1.04, "lead_ms": 50, "gap_ms": 120},
-    "EMPATHETIC_MISTAKE": {"speed": 0.97, "lead_ms": 100, "gap_ms": 250},
-    "SLOW_TEACH": {"speed": 0.91, "lead_ms": 150, "gap_ms": 350},
-    "BREAKTHROUGH_LIFT": {"speed": 1.02, "lead_ms": 150, "gap_ms": 180},
-    "WARM_CLOSE": {"speed": 0.99, "lead_ms": 100, "gap_ms": 220},
+    "HOOK_PUNCH": {"gain_db": 1.5, "rate": 1.00, "speed": 1.00, "lead_ms": 0, "gap_ms": 400, "pause_after_sec": 0.40},
+    "EMPATHETIC_MISTAKE": {"gain_db": -1.5, "rate": 0.97, "speed": 0.97, "lead_ms": 0, "gap_ms": 250, "pause_after_sec": 0.25},
+    "MIDDLE_EXPLAIN": {"gain_db": 0.0, "rate": 0.98, "speed": 0.98, "lead_ms": 0, "gap_ms": 220, "pause_after_sec": 0.22},
+    "SLOW_TEACH": {"gain_db": -2.5, "rate": 0.95, "speed": 0.95, "lead_ms": 0, "gap_ms": 350, "pause_after_sec": 0.35},
+    "BREAKTHROUGH_LIFT": {"gain_db": 1.0, "rate": 1.00, "speed": 1.00, "lead_ms": 0, "gap_ms": 300, "pause_after_sec": 0.30},
+    "WARM_CLOSE": {"gain_db": -1.5, "rate": 0.97, "speed": 0.97, "lead_ms": 0, "gap_ms": 450, "pause_after_sec": 0.45},
 }
+
+PUNCTUATION_PAUSE_SEC: dict[str, float] = {
+    "?": 0.40,
+    "...": 0.35,
+    "…": 0.35,
+    "—": 0.20,
+    "–": 0.20,
+    ".": 0.25,
+    "!": 0.25,
+}
+
+
+def resolve_voice_tone_preset(voice_tone: str, profile_presets: dict[str, Any] | None = None) -> dict[str, float]:
+    """Return normalized `{gain_db, rate, speed, pause_after_sec, gap_ms, lead_ms}` for any tone (legacy-safe)."""
+    key = (voice_tone or "MIDDLE_EXPLAIN").upper().strip()
+    base = dict(VOICE_TONE_PRESETS.get(key) or VOICE_TONE_PRESETS["MIDDLE_EXPLAIN"])
+    override = (profile_presets or {}).get(key)
+    if isinstance(override, dict):
+        if override.get("gain_db") is not None:
+            base["gain_db"] = float(override["gain_db"])
+        if override.get("rate") is not None:
+            r = float(override["rate"])
+            base["rate"] = r
+            base["speed"] = r
+        elif override.get("speed") is not None:
+            r = float(override["speed"])
+            base["rate"] = r
+            base["speed"] = r
+        if override.get("pause_after_sec") is not None:
+            p = max(0.05, min(1.0, float(override["pause_after_sec"])))
+            base["pause_after_sec"] = p
+            base["gap_ms"] = int(round(p * 1000))
+    return base
+
+
+def split_narration_phrases(text: str) -> list[tuple[str, float]]:
+    """Split narration at natural phrase boundaries (`?`, `!`, `.`, `...`, `—`) with gentle pause durations.
+
+    Returns list of `(phrase_text, pause_after_sec)`. Final phrase carries `0.0` intra-scene pause
+    (the scene's `pause_after_sec` handles inter-scene separation).
+    """
+    raw = re.sub(r"\s+", " ", (text or "").strip())
+    if not raw:
+        return []
+    parts = re.split(r"(\.\.\.|…|[?!.]|[—–])", raw)
+    phrases: list[tuple[str, float]] = []
+    buf = ""
+    i = 0
+    while i < len(parts):
+        tok = parts[i]
+        delim = parts[i + 1] if (i + 1 < len(parts)) else ""
+        piece = (tok or "").strip()
+        if piece:
+            buf = f"{buf} {piece}".strip() if buf else piece
+        if delim:
+            # Keep decimal numbers like 2.5 together
+            if delim == "." and buf and buf[-1].isdigit() and (i + 2 < len(parts)) and (parts[i + 2] or "").lstrip()[:1].isdigit():
+                buf = f"{buf}."
+                i += 2
+                continue
+            punct_text = f"{buf}{delim}" if delim in ("?", "!", ".", "...", "…") else buf
+            pause_s = float(PUNCTUATION_PAUSE_SEC.get(delim, 0.25))
+            if punct_text.strip():
+                phrases.append((punct_text.strip(), pause_s))
+            buf = ""
+        i += 2
+    if buf.strip():
+        phrases.append((buf.strip(), 0.0))
+    if phrases:
+        last_txt, _ = phrases[-1]
+        phrases[-1] = (last_txt, 0.0)
+    return phrases
+
+
+def _trim_silence_pcm16(
+    pcm: bytes,
+    *,
+    nchannels: int,
+    framerate: int,
+    threshold: int = 240,
+    pad_ms: int = 45,
+) -> bytes:
+    """Safely trim leading & trailing dead air from 16-bit PCM while keeping consonant tails intact."""
+    if not pcm or nchannels <= 0:
+        return pcm
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    total_frames = len(samples) // nchannels
+    if total_frames == 0:
+        return pcm
+
+    first_frame = None
+    last_frame = None
+    for f in range(total_frames):
+        base = f * nchannels
+        peak = max(abs(samples[base + ch]) for ch in range(nchannels))
+        if peak > threshold:
+            first_frame = f
+            break
+    if first_frame is None:
+        # All silence: keep a tiny minimal frame to avoid zero-byte WAV
+        keep = min(total_frames, max(1, int(round(framerate * 0.05))))
+        return samples[: keep * nchannels].tobytes()
+
+    for f in range(total_frames - 1, first_frame - 1, -1):
+        base = f * nchannels
+        peak = max(abs(samples[base + ch]) for ch in range(nchannels))
+        if peak > threshold:
+            last_frame = f
+            break
+    last_frame = last_frame if last_frame is not None else first_frame
+    pad_frames = max(0, int(round((framerate * pad_ms) / 1000.0)))
+    s_idx = max(0, first_frame - pad_frames) * nchannels
+    e_idx = min(total_frames, last_frame + 1 + pad_frames) * nchannels
+    return samples[s_idx:e_idx].tobytes()
+
+
+def _apply_gain_and_fade_pcm16(
+    pcm: bytes,
+    *,
+    nchannels: int,
+    framerate: int,
+    gain_db: float = 0.0,
+    fade_ms: int = BOUNDARY_FADE_MS,
+) -> bytes:
+    """Apply per-scene dB gain offset + smooth 15-25ms boundary fade-in/fade-out (soft clip-safe)."""
+    if not pcm or nchannels <= 0:
+        return pcm
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    total_frames = len(samples) // nchannels
+    if total_frames == 0:
+        return pcm
+
+    mult = 10.0 ** (float(gain_db) / 20.0)
+    fade_frames = min(total_frames // 2, max(1, int(round((framerate * max(0, fade_ms)) / 1000.0))))
+
+    for f in range(total_frames):
+        env = 1.0
+        if fade_frames > 0:
+            if f < fade_frames:
+                env = f / float(fade_frames)
+            elif f >= total_frames - fade_frames:
+                env = (total_frames - 1 - f) / float(fade_frames)
+        factor = mult * env
+        base = f * nchannels
+        for ch in range(nchannels):
+            val = int(round(samples[base + ch] * factor))
+            if val > 32767:
+                val = 32767
+            elif val < -32768:
+                val = -32768
+            samples[base + ch] = val
+    return samples.tobytes()
+
+
+def _write_scene_processed_wav(
+    phrase_entries: list[tuple[Path, float]],
+    out_wav: Path,
+    *,
+    gain_db: float = 0.0,
+    fade_ms: int = BOUNDARY_FADE_MS,
+) -> float:
+    """Trim silence per phrase, insert punctuation pauses, apply scene gain_db + smooth boundary fades."""
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    params = None
+    chunks: list[bytes] = []
+    for idx, (p, pause_sec) in enumerate(phrase_entries):
+        with wave.open(str(p), "rb") as wf:
+            cur_p = wf.getparams()
+            if params is None:
+                params = cur_p
+            raw = wf.readframes(cur_p.nframes)
+        if cur_p.sampwidth == 2:
+            trimmed = _trim_silence_pcm16(raw, nchannels=cur_p.nchannels, framerate=cur_p.framerate)
+            faded = _apply_gain_and_fade_pcm16(
+                trimmed,
+                nchannels=cur_p.nchannels,
+                framerate=cur_p.framerate,
+                gain_db=gain_db,
+                fade_ms=fade_ms,
+            )
+            chunks.append(faded)
+        else:
+            chunks.append(raw)
+        if idx < len(phrase_entries) - 1 and pause_sec > 0:
+            gap_frames = int(round(cur_p.framerate * float(pause_sec)))
+            chunks.append(b"\x00" * (gap_frames * cur_p.nchannels * cur_p.sampwidth))
+    assert params is not None
+    with wave.open(str(out_wav), "wb") as out_wf:
+        out_wf.setnchannels(params.nchannels)
+        out_wf.setsampwidth(params.sampwidth)
+        out_wf.setframerate(params.framerate)
+        for ch in chunks:
+            out_wf.writeframes(ch)
+    return _wav_duration_sec(out_wav)
 
 MUSIC_CUE_TO_ENVELOPE: dict[str, dict[str, Any]] = {
     "SUDDEN_HIT": {"mode": "SWELL", "db": -10.5, "mute_drop_sec": 0.0},
@@ -184,6 +384,11 @@ def run_audio_first_for_project(
                 "music_envelope": str(s.get("music_envelope") or "REDUCE").upper(),
                 "music_cue": str(s.get("music_cue") or "").upper(),
                 "voice_tone": str(s.get("voice_tone") or "").upper(),
+                "pause_after_sec": s.get("pause_after_sec"),
+                "emphasis_words": s.get("emphasis_words") or [],
+                "visual_mark": str(s.get("visual_mark") or "none").strip().lower(),
+                "bone_pain_zone": s.get("bone_pain_zone"),
+                "caption_color_role": str(s.get("caption_color_role") or "").strip().lower(),
             }
             for s in pkt.scenes_json
         ]
@@ -198,6 +403,11 @@ def run_audio_first_for_project(
                 "music_envelope": "REDUCE",
                 "music_cue": "",
                 "voice_tone": "",
+                "pause_after_sec": None,
+                "emphasis_words": [],
+                "visual_mark": "none",
+                "bone_pain_zone": None,
+                "caption_color_role": "",
             }
             for s in scenes_db
         ]
@@ -232,6 +442,7 @@ def run_audio_first_for_project(
         dur = float(res.get("duration_sec") or _wav_duration_sec(cpath))
         return cpath, dur, False
 
+    profile_tone_presets = dict(ap.get("voice_tone_presets") or {})
     timing_scenes: list[dict[str, Any]] = []
     over_scenes: list[dict[str, Any]] = []
     joined_wavs: list[tuple[Path, int]] = []
@@ -243,21 +454,47 @@ def run_audio_first_for_project(
         raw_txt = sc["text"]
         target_sec = max(1.0, float(sc["target_duration_sec"] or 5.0))
         pacing_mode = str(sc.get("pacing_mode") or "NORMAL").upper()
-        voice_tone = str(sc.get("voice_tone") or "").upper()
-        tone_cfg = VOICE_TONE_PRESETS.get(voice_tone)
+        voice_tone = str(sc.get("voice_tone") or "").upper() or "MIDDLE_EXPLAIN"
+        tone_cfg = resolve_voice_tone_preset(voice_tone, profile_tone_presets)
         pacing_cfg = dict(pacing_presets.get(pacing_mode) or pacing_presets.get("NORMAL") or {})
         if speed_override is not None:
             scene_speed = float(speed_override)
-        elif tone_cfg:
-            scene_speed = float(tone_cfg["speed"])
+        elif voice_tone in VOICE_TONE_PRESETS or voice_tone in profile_tone_presets:
+            scene_speed = float(tone_cfg["rate"])
         else:
             scene_speed = float(pacing_cfg.get("speed") or base_speed)
-        scene_lead_ms = int(tone_cfg["lead_ms"]) if tone_cfg else 0
-        scene_gap_ms = int(tone_cfg["gap_ms"]) if tone_cfg else int(pacing_cfg.get("gap_ms") if pacing_cfg.get("gap_ms") is not None else BREATH_GAP_MS)
+        scene_gain_db = float(tone_cfg["gain_db"])
+        raw_pause_override = sc.get("pause_after_sec")
+        if raw_pause_override is not None and str(raw_pause_override).strip() != "":
+            try:
+                scene_pause_sec = max(0.18, min(0.50, float(raw_pause_override)))
+            except (TypeError, ValueError):
+                scene_pause_sec = float(tone_cfg["pause_after_sec"])
+        else:
+            scene_pause_sec = float(tone_cfg["pause_after_sec"])
+        scene_lead_ms = 0
+        scene_gap_ms = int(round(scene_pause_sec * 1000))
         music_cue = str(sc.get("music_cue") or "").upper()
         cue_env = MUSIC_CUE_TO_ENVELOPE.get(music_cue)
         music_env = cue_env["mode"] if cue_env else str(sc.get("music_envelope") or "REDUCE").upper()
         clean_txt = preprocess_tts_text(raw_txt, pronunciations)
+
+        emph_raw = sc.get("emphasis_words") or []
+        if isinstance(emph_raw, str):
+            emphasis_words = [w.strip() for w in emph_raw.split(",") if w.strip()]
+        else:
+            emphasis_words = [str(w).strip() for w in emph_raw if str(w).strip()]
+        visual_mark = str(sc.get("visual_mark") or "none").strip().lower()
+        caption_role = str(sc.get("caption_color_role") or "").strip().lower()
+        if not caption_role:
+            if visual_mark == "x_wrong" or sc.get("bone_pain_zone") or voice_tone == "EMPATHETIC_MISTAKE":
+                caption_role = "mistake_pain"
+            elif visual_mark == "check_correct" or voice_tone == "BREAKTHROUGH_LIFT":
+                caption_role = "correct_fix"
+            elif voice_tone == "MIDDLE_EXPLAIN":
+                caption_role = "muscle_focus"
+            else:
+                caption_role = "neutral"
 
         if not clean_txt:
             dur_ms = int(round(target_sec * 1000))
@@ -267,18 +504,25 @@ def run_audio_first_for_project(
                     "start_ms": cursor_ms,
                     "end_ms": cursor_ms + dur_ms,
                     "duration_ms": dur_ms,
+                    "speech_duration_ms": 0,
                     "target_duration_sec": round(target_sec, 2),
                     "text": "",
                     "clean_text": "",
                     "word_count": 0,
                     "voice_id": voice_id,
                     "speed_used": scene_speed,
+                    "gain_db": scene_gain_db,
+                    "pause_after_sec": round(scene_pause_sec, 2),
                     "pacing_mode": pacing_mode,
                     "music_envelope": music_env,
                     "music_cue": music_cue or "SUBTLE_BED",
-                    "voice_tone": voice_tone or "SLOW_TEACH",
+                    "voice_tone": voice_tone,
                     "lead_ms": scene_lead_ms,
                     "gap_after_ms": scene_gap_ms,
+                    "emphasis_words": emphasis_words[:2],
+                    "visual_mark": visual_mark,
+                    "caption_color_role": caption_role,
+                    "phrase_count": 0,
                     "cache_hit": False,
                     "fit_status": "SILENT",
                     "wav_path": None,
@@ -287,20 +531,39 @@ def run_audio_first_for_project(
             cursor_ms += dur_ms
             continue
 
+        phrases = split_narration_phrases(clean_txt)
+        if not phrases:
+            phrases = [(clean_txt, 0.0)]
+
+        def _synth_scene_phrases(spd: float) -> tuple[Path, float, int]:
+            p_entries: list[tuple[Path, float]] = []
+            local_hits = 0
+            for ph_txt, ph_pause in phrases:
+                ph_path, _ph_dur, ph_hit = _synthesize_cached(ph_txt, spd)
+                if ph_hit:
+                    local_hits += 1
+                p_entries.append((ph_path, ph_pause))
+            proc_wav = audio_dir / f"scene_{num:02d}_proc_{int(round(spd * 100))}.wav"
+            proc_dur = _write_scene_processed_wav(
+                p_entries,
+                proc_wav,
+                gain_db=scene_gain_db,
+                fade_ms=BOUNDARY_FADE_MS,
+            )
+            return proc_wav, proc_dur, local_hits
+
         used_speed = scene_speed
-        wav_path, wav_dur, hit = _synthesize_cached(clean_txt, used_speed)
-        if hit:
-            cache_hits += 1
+        wav_path, wav_dur, local_hits = _synth_scene_phrases(used_speed)
+        cache_hits += local_hits
 
         fit_status = "FITS"
         if wav_dur > target_sec:
-            if wav_dur <= target_sec * MAX_OVERSHOOT_RATIO:
-                adj_speed = min(MAX_AUTO_ADJUST_SPEED, round(scene_speed * (wav_dur / (target_sec * 0.97)), 2))
+            if wav_dur <= target_sec * MAX_OVERSHOOT_RATIO and used_speed < MAX_AUTO_ADJUST_SPEED:
+                adj_speed = min(MAX_AUTO_ADJUST_SPEED, round(used_speed * (wav_dur / (target_sec * 0.99)), 2))
                 if adj_speed > used_speed:
                     used_speed = adj_speed
-                    wav_path, wav_dur, hit2 = _synthesize_cached(clean_txt, used_speed)
-                    if hit2:
-                        cache_hits += 1
+                    wav_path, wav_dur, local_hits2 = _synth_scene_phrases(used_speed)
+                    cache_hits += local_hits2
                     fit_status = "FITS_ADJUSTED" if wav_dur <= target_sec else "OVER_NEEDS_TRIM"
                 else:
                     fit_status = "OVER_NEEDS_TRIM"
@@ -316,7 +579,7 @@ def run_audio_first_for_project(
                     "target_duration_sec": round(target_sec, 2),
                     "over_by_sec": over_by,
                     "text": raw_txt,
-                    "suggestion": f"Shorten Scene {num} narration by ~{max(1, int(round(over_by * 2.4)))} words so it fits <= {target_sec:g}s cleanly.",
+                    "suggestion": f"Shorten Scene {num} narration by ~{max(1, int(round(over_by * 2.3)))} words (or extend clip) — voice kept <= {MAX_AUTO_ADJUST_SPEED:.2f}x.",
                 }
             )
 
@@ -328,19 +591,26 @@ def run_audio_first_for_project(
                 "start_ms": cursor_ms,
                 "end_ms": cursor_ms + dur_ms,
                 "duration_ms": dur_ms,
+                "speech_duration_ms": dur_ms,
                 "target_duration_sec": round(target_sec, 2),
                 "text": raw_txt,
                 "clean_text": clean_txt,
                 "word_count": len(raw_txt.split()),
                 "voice_id": voice_id,
                 "speed_used": used_speed,
+                "gain_db": scene_gain_db,
+                "pause_after_sec": round(scene_pause_sec, 2),
                 "pacing_mode": pacing_mode,
                 "music_envelope": music_env,
                 "music_cue": music_cue or "SUBTLE_BED",
-                "voice_tone": voice_tone or "SLOW_TEACH",
+                "voice_tone": voice_tone,
                 "lead_ms": scene_lead_ms,
                 "gap_after_ms": scene_gap_ms,
-                "cache_hit": hit,
+                "emphasis_words": emphasis_words[:2],
+                "visual_mark": visual_mark,
+                "caption_color_role": caption_role,
+                "phrase_count": len(phrases),
+                "cache_hit": local_hits == len(phrases),
                 "fit_status": fit_status,
                 "tempo_cue": sc.get("tempo_cue") or "",
                 "wav_path": rel_wav,
@@ -349,10 +619,10 @@ def run_audio_first_for_project(
         joined_wavs.append((wav_path, scene_gap_ms))
         cursor_ms += dur_ms + scene_gap_ms
 
-        # Update DB Scene duration directly from rendered WAV timing
+        # Update DB Scene duration directly from exact narration + pause timing
         db_sc = next((x for x in scenes_db if x.scene_number == num), None)
-        if db_sc and fit_status != "OVER_NEEDS_TRIM":
-            db_sc.duration_sec = round(max(target_sec, wav_dur), 2)
+        if db_sc:
+            db_sc.duration_sec = round(wav_dur + scene_pause_sec, 2)
 
     master_rel = None
     master_check = None

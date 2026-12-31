@@ -42,6 +42,44 @@ def measure_clip_mean_db(media_path: Path) -> float | None:
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
+def measure_integrated_lufs(audio_path: Path | None) -> float | None:
+    """Measure integrated loudness (LUFS) via FFmpeg loudnorm JSON analysis (read-only)."""
+    if not audio_path or not audio_path.exists():
+        return None
+    cmd = [
+        "ffmpeg", "-hide_banner", "-nostats",
+        "-i", str(audio_path),
+        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
+        "-f", "null", "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        raw = proc.stderr or ""
+        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", raw, re.DOTALL)
+        if not m:
+            return None
+        info = json.loads(m.group(0))
+        val = float(info.get("input_i"))
+        if val <= -70.0 or val >= 10.0:
+            return None
+        return round(val, 2)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def build_linear_mastering_filter(audio_path: Path | None, *, target_lufs: float = -14.0) -> str:
+    """Return a uniform static gain shift + peak-safe limiter (`TP=-1.5 dBFS`, `limit=0.84`).
+
+    Preserves exact relative dB contrast between HOOK_PUNCH (+1.5 dB) and SLOW_TEACH (-2.5 dB)
+    without single-pass dynamic `loudnorm` squashing.
+    """
+    measured = measure_integrated_lufs(audio_path)
+    if measured is None:
+        return "alimiter=limit=0.84:level=disabled"
+    delta_db = max(-12.0, min(12.0, round(float(target_lufs) - measured, 2)))
+    return f"volume={delta_db:.2f}dB,alimiter=limit=0.84:level=disabled"
+
+
 def _escape_ffmpeg_path(p: Path) -> str:
     return str(p).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
@@ -363,6 +401,21 @@ class FFmpegVideoEditor(BaseVideoEditor):
                 hud_idx = extra_inputs
                 extra_inputs += 1
 
+            # Optional top-left corner `X` / `✓` PNG badges synced strictly to scene audio timings
+            badge_inputs: list[tuple[int, float, float]] = []
+            for b in (req.corner_badges or []):
+                bp = Path(b["path"]) if b.get("path") else None
+                if bp and bp.exists():
+                    final_cmd += ["-i", str(bp)]
+                    badge_inputs.append(
+                        (
+                            extra_inputs,
+                            max(0.0, float(b.get("start_sec") or 0.0)),
+                            max(0.05, float(b.get("end_sec") or 0.05)),
+                        )
+                    )
+                    extra_inputs += 1
+
             # Optional multi-track timeline audio segments (millisecond trim/delay/duplicate/volume)
             seg_inputs: list[tuple[int, Any]] = []
             if req.audio_segments:
@@ -398,7 +451,7 @@ class FFmpegVideoEditor(BaseVideoEditor):
             audio_map = "0:a:0"
             video_map = "0:v:0"
             filter_parts: list[str] = []
-            if logo_idx is not None or hud_idx is not None:
+            if logo_idx is not None or hud_idx is not None or badge_inputs:
                 cur_v = "0:v:0"
                 if vf_parts:
                     filter_parts.append(f"[0:v:0]{','.join(vf_parts)}[vbase]")
@@ -410,12 +463,21 @@ class FFmpegVideoEditor(BaseVideoEditor):
                     if hud_idx is not None:
                         logo_max_w = max(72, int(req.width * 0.10))
                         filter_parts.append(f"[{logo_idx}:v:0]scale='min({logo_max_w},iw)':-1[logo]")
-                        filter_parts.append(f"[{cur_v}][logo]overlay=W-w-68:64[vout]")
+                        filter_parts.append(f"[{cur_v}][logo]overlay=W-w-68:64[vlogo]")
                     else:
                         logo_max_w = max(84, int(req.width * 0.13))
                         filter_parts.append(f"[{logo_idx}:v:0]scale='min({logo_max_w},iw)':-1[logo]")
-                        filter_parts.append(f"[{cur_v}][logo]overlay=W-w-28:28[vout]")
-                    cur_v = "vout"
+                        filter_parts.append(f"[{cur_v}][logo]overlay=W-w-28:28[vlogo]")
+                    cur_v = "vlogo"
+                for bi_pos, (b_idx, b_start, b_end) in enumerate(badge_inputs):
+                    badge_px = max(68, int(round(req.width * 0.085)))
+                    pad_tl = max(28, int(round(req.width * 0.034)))
+                    out_lbl = f"vbdg{bi_pos}"
+                    filter_parts.append(f"[{b_idx}:v:0]scale={badge_px}:-1[bdgimg{bi_pos}]")
+                    filter_parts.append(
+                        f"[{cur_v}][bdgimg{bi_pos}]overlay={pad_tl}:{pad_tl}:enable='between(t,{b_start:.3f},{b_end:.3f})'[{out_lbl}]"
+                    )
+                    cur_v = out_lbl
                 video_map = f"[{cur_v}]"
             elif vf_parts:
                 filter_parts.append(f"[0:v:0]{','.join(vf_parts)}[vout]")
@@ -517,7 +579,8 @@ class FFmpegVideoEditor(BaseVideoEditor):
                     else:
                         mix_tail = "[voraw][muduck]amix=inputs=2:duration=first:normalize=0:dropout_transition=2"
                 if req.normalize_audio:
-                    mix_tail += ",loudnorm=I=-14:TP=-1.5:LRA=11"
+                    master_flt = build_linear_mastering_filter(req.voiceover_path, target_lufs=-14.0)
+                    mix_tail += f",{master_flt}"
                 filter_parts.append(f"{mix_tail},apad[aout]")
                 audio_map = "[aout]"
             elif vo_idx is not None:
@@ -532,11 +595,13 @@ class FFmpegVideoEditor(BaseVideoEditor):
                     else:
                         mix_tail = "[voraw][clipmu]amix=inputs=2:duration=first:normalize=0:dropout_transition=2"
                     if req.normalize_audio:
-                        mix_tail += ",loudnorm=I=-14:TP=-1.5:LRA=11"
+                        master_flt = build_linear_mastering_filter(req.voiceover_path, target_lufs=-14.0)
+                        mix_tail += f",{master_flt}"
                     filter_parts.append(f"{mix_tail},apad[aout]")
                 else:
                     if req.normalize_audio:
-                        vo_chain = f"[{vo_idx}:a:0]loudnorm=I=-14:TP=-1.5:LRA=11,volume={req.voiceover_volume:.2f}"
+                        master_flt = build_linear_mastering_filter(req.voiceover_path, target_lufs=-14.0)
+                        vo_chain = f"[{vo_idx}:a:0]volume={req.voiceover_volume:.2f},{master_flt}"
                     else:
                         vo_chain = f"[{vo_idx}:a:0]volume={req.voiceover_volume:.2f}"
                     filter_parts.append(f"{vo_chain},apad[aout]")

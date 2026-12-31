@@ -2028,7 +2028,7 @@ export function ChannelBrainPanel({
                           setBusy(`mgen-${pr.preset_key}`);
                           try {
                             const res = await apiSend<any>(`/api/brain/channels/${channelId}/music-presets/generate`, "POST", {
-                              prompt_text: pr.prompt,
+                              prompt_text: pr.json_prompt || pr.prompt,
                               title: pr.title,
                               mood: pr.mood,
                               bpm: pr.bpm,
@@ -2083,12 +2083,12 @@ export function ChannelBrainPanel({
                         className="btn ghost sm"
                         onClick={async () => {
                           try {
-                            await navigator.clipboard.writeText(pr.prompt);
-                            onNotice("ok", `Copied '${pr.preset_key}' prompt.`);
+                            await navigator.clipboard.writeText(pr.json_prompt || pr.prompt);
+                            onNotice("ok", `Copied '${pr.preset_key}' 7-key JSON prompt.`);
                           } catch { /* ignore */ }
                         }}
                       >
-                        <Copy size={11} /> Copy
+                        <Copy size={11} /> Copy JSON
                       </button>
                       <button
                         className="btn ghost sm"

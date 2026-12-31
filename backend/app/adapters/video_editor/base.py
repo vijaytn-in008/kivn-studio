@@ -62,6 +62,7 @@ class RenderRequest:
     music_envelope_segments: list[dict[str, Any]] = field(default_factory=list)
     elevation_stinger_path: Path | None = None
     elevation_stinger_start_sec: float = 0.0
+    corner_badges: list[dict[str, Any]] = field(default_factory=list)
     style_grade: str = "natural"
     preset_name: str = "youtube_shorts_1080x1920"
     extra: dict[str, Any] = field(default_factory=dict)

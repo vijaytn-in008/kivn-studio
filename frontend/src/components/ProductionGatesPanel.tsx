@@ -390,9 +390,35 @@ export function Gate1PacketPanel({
 
       {/* Validation Errors (only shown when actually failing) */}
       {(val.errors || []).length > 0 && (
-        <div className="banner warn">
-          <AlertTriangle size={14} />
-          <span><strong>{val.errors.length} issue(s):</strong> {(val.errors as string[]).join(" • ")}</span>
+        <div className="banner warn" style={{ flexWrap: "wrap", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "inline-flex", alignItems: "flex-start", gap: 6, flex: 1, minWidth: 220 }}>
+            <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span><strong>{val.errors.length} issue(s):</strong> {(val.errors as string[]).join(" • ")}</span>
+          </div>
+          <button
+            className="btn sm"
+            disabled={busy !== null}
+            onClick={async () => {
+              setBusy("patch-errors");
+              try {
+                const res = await apiSend<any>(`/api/packets/projects/${project.id}/patch-validation-errors`, "POST", {
+                  service_key: pkt.generator_service || "claude",
+                });
+                if (res.packet) setPkt(res.packet);
+                if (res.status === "SUCCEEDED" || res.status === "NO_ERRORS") {
+                  onNotice("ok", res.patched_count > 0 ? `Auto-patched ${res.patched_count} field(s) in Claude.` : res.message);
+                } else {
+                  onNotice("warn", res.message || "Could not patch remaining errors — review manually.");
+                }
+              } catch (err) {
+                onNotice("error", err instanceof Error ? err.message : String(err));
+              } finally {
+                setBusy(null);
+              }
+            }}
+          >
+            <Wand2 size={12} /> {busy === "patch-errors" ? "Patching…" : "Fix Errors in Claude (Patch Only)"}
+          </button>
         </div>
       )}
 
@@ -618,8 +644,24 @@ export function Gate1PacketPanel({
                   className="btn sm"
                   onClick={async () => {
                     try {
-                      await navigator.clipboard.writeText(pkt.music_direction?.custom_flow_music_prompt || "");
-                      onNotice("ok", "Copied Flow Music prompt.");
+                      const md = pkt.music_direction || {};
+                      const raw = String(md.custom_flow_music_prompt || "");
+                      const bpmMatch = raw.match(/(\d{2,3})\s*BPM/i);
+                      const jsonPayload = JSON.stringify(
+                        {
+                          genre_mood: "minimalist calm coaching lo-fi",
+                          tempo_bpm: bpmMatch ? Number(bpmMatch[1]) : 104,
+                          key_feel: "warm focused minor-to-bright lift",
+                          duration_sec: Number(pkt.target_duration_sec || 35),
+                          instruments: "muted kick, light snap percussion, warm sub-bass, soft synth pulse",
+                          dynamic_arc: md.elevation_timestamp_notes || raw || "hook hit -> subtle bed -> mute drop -> payoff swell",
+                          vocals: "instrumental only, no vocals",
+                        },
+                        null,
+                        2
+                      );
+                      await navigator.clipboard.writeText(jsonPayload);
+                      onNotice("ok", "Copied Flow Music 7-key JSON prompt.");
                     } catch { /* ignore */ }
                   }}
                 >
@@ -929,15 +971,50 @@ export function Gate1PacketPanel({
                     <span className="muted" style={{ fontSize: 10.5 }}>Voice Tone</span>
                     <select
                       className="input"
-                      value={activeSc.voice_tone || "SLOW_TEACH"}
+                      value={activeSc.voice_tone || "MIDDLE_EXPLAIN"}
                       onChange={(e) => patchScene(selectedSceneIdx, { voice_tone: e.target.value })}
                     >
-                      <option value="HOOK_PUNCH">HOOK_PUNCH (1.04x)</option>
-                      <option value="EMPATHETIC_MISTAKE">EMPATHETIC_MISTAKE (0.97x)</option>
-                      <option value="SLOW_TEACH">SLOW_TEACH (0.91x)</option>
-                      <option value="BREAKTHROUGH_LIFT">BREAKTHROUGH_LIFT (1.02x)</option>
-                      <option value="WARM_CLOSE">WARM_CLOSE (0.99x)</option>
+                      <option value="HOOK_PUNCH">HOOK_PUNCH (+1.5 dB · 1.00x)</option>
+                      <option value="EMPATHETIC_MISTAKE">EMPATHETIC_MISTAKE (-1.5 dB · 0.97x)</option>
+                      <option value="MIDDLE_EXPLAIN">MIDDLE_EXPLAIN (0.0 dB · 0.98x)</option>
+                      <option value="SLOW_TEACH">SLOW_TEACH (-2.5 dB · 0.95x)</option>
+                      <option value="BREAKTHROUGH_LIFT">BREAKTHROUGH_LIFT (+1.0 dB · 1.00x)</option>
+                      <option value="WARM_CLOSE">WARM_CLOSE (-1.5 dB · 0.97x)</option>
                     </select>
+                  </div>
+                  <div>
+                    <span className="muted" style={{ fontSize: 10.5 }}>Pause After (sec)</span>
+                    <input
+                      type="number"
+                      step="0.02"
+                      min="0.18"
+                      max="0.50"
+                      className="input tabular"
+                      placeholder="Auto"
+                      value={activeSc.pause_after_sec ?? ""}
+                      onChange={(e) =>
+                        patchScene(selectedSceneIdx, {
+                          pause_after_sec: e.target.value === "" ? null : Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div style={{ gridColumn: "1 / -1" }}>
+                    <span className="muted" style={{ fontSize: 10.5 }}>Emphasis Words (1–2 comma-separated)</span>
+                    <input
+                      className="input"
+                      placeholder="e.g., elbow, flare"
+                      value={Array.isArray(activeSc.emphasis_words) ? activeSc.emphasis_words.join(", ") : (activeSc.emphasis_words || "")}
+                      onChange={(e) =>
+                        patchScene(selectedSceneIdx, {
+                          emphasis_words: e.target.value
+                            .split(",")
+                            .map((w) => w.trim())
+                            .filter(Boolean)
+                            .slice(0, 2),
+                        })
+                      }
+                    />
                   </div>
                   <div>
                     <span className="muted" style={{ fontSize: 10.5 }}>Pacing Mode</span>
@@ -958,6 +1035,74 @@ export function Gate1PacketPanel({
                     >
                       {envelopeOptions.map((me) => <option key={me} value={me}>{me}</option>)}
                     </select>
+                  </div>
+                </div>
+              </div>
+
+              <div className="inspector-section">
+                <span className="director-field-label">Visual Cues &amp; Highlights</span>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <div>
+                    <span className="muted" style={{ fontSize: 10.5 }}>Visual Mark</span>
+                    <select
+                      className="input"
+                      value={activeSc.visual_mark || "none"}
+                      onChange={(e) => patchScene(selectedSceneIdx, { visual_mark: e.target.value })}
+                    >
+                      <option value="none">none</option>
+                      <option value="x_wrong">x_wrong (Crimson X)</option>
+                      <option value="check_correct">check_correct (Emerald ✓)</option>
+                      <option value="x_vs_check">x_vs_check (Split)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <span className="muted" style={{ fontSize: 10.5 }}>Caption Color Role</span>
+                    <select
+                      className="input"
+                      value={activeSc.caption_color_role || "neutral"}
+                      onChange={(e) => patchScene(selectedSceneIdx, { caption_color_role: e.target.value })}
+                    >
+                      <option value="neutral">neutral (#191B18)</option>
+                      <option value="mistake_pain">mistake_pain (#C92A2A)</option>
+                      <option value="correct_fix">correct_fix (#1B7F4B)</option>
+                      <option value="muscle_focus">muscle_focus (#C85A0E)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <span className="muted" style={{ fontSize: 10.5 }}>Pain Highlight Style</span>
+                    <select
+                      className="input"
+                      value={activeSc.pain_highlight_style || "none"}
+                      onChange={(e) => patchScene(selectedSceneIdx, { pain_highlight_style: e.target.value })}
+                    >
+                      <option value="none">none</option>
+                      <option value="red_joint_ring">red_joint_ring</option>
+                      <option value="red_pinch_lines">red_pinch_lines</option>
+                    </select>
+                  </div>
+                  <div>
+                    <span className="muted" style={{ fontSize: 10.5 }}>Muscle Highlight</span>
+                    <select
+                      className="input"
+                      value={activeSc.muscle_highlight_color || "amber_tension"}
+                      onChange={(e) => patchScene(selectedSceneIdx, { muscle_highlight_color: e.target.value })}
+                    >
+                      <option value="amber_tension">amber_tension (Burnt Amber)</option>
+                      <option value="none">none</option>
+                    </select>
+                  </div>
+                  <div style={{ gridColumn: "1 / -1" }}>
+                    <span className="muted" style={{ fontSize: 10.5 }}>Bone / Joint Pain Zone (separate from muscle)</span>
+                    <input
+                      className="input"
+                      placeholder="e.g., lower cervical spine"
+                      value={activeSc.bone_pain_zone || ""}
+                      onChange={(e) =>
+                        patchScene(selectedSceneIdx, {
+                          bone_pain_zone: e.target.value.trim() ? e.target.value : null,
+                        })
+                      }
+                    />
                   </div>
                 </div>
               </div>

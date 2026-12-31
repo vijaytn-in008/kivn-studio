@@ -1206,3 +1206,112 @@ def run_web_chat_prompt(
         return browser_runtime._run(_execute, timeout=effective_wait_sec + adaptive["upload_wait_sec"] + 165.0)  # noqa: SLF001
     finally:
         _set_run_state(running=False, phase="idle", message="", stop_requested=False)
+
+
+def run_same_tab_followup_prompt(
+    *,
+    service_key: str,
+    adapter_dir: Path,
+    prompt_text: str,
+    account_key: str | None = None,
+    max_wait_sec: int = 90,
+) -> AdapterResult:
+    """Send a tiny follow-up patch prompt inside the ALREADY-OPEN chat tab (never opens new chat).
+
+    Safety rules:
+    - Reuses the existing tab for `service_key` so Claude/ChatGPT/Gemini keeps context.
+    - NEVER sends if the tab is currently streaming, rate-limited, or not signed in.
+    """
+    spec = SERVICES[service_key]
+    cfg = _load_selectors(adapter_dir)
+    base_url = cfg.get("url", spec.url)
+    account = browser_runtime.resolve_account(account_key=account_key, service_key=service_key)
+    _reset_stop_for_new_run(service_key, account.account_key)
+
+    def _paused(reason: str, msg: str, page: Any | None = None, extra: dict[str, Any] | None = None) -> AdapterResult:
+        shot = None
+        url = base_url
+        if page is not None:
+            try:
+                url = page.url or base_url
+                shot = browser_runtime._save_screenshot(page, account.account_key, service_key)  # noqa: SLF001
+            except Exception:  # noqa: BLE001
+                pass
+        data: dict[str, Any] = {"account_key": account.account_key, "manual_prompt": prompt_text}
+        if extra:
+            data.update(extra)
+        return AdapterResult(
+            status="PAUSED_FOR_HUMAN",
+            pause_reason=reason,
+            message=msg,
+            external_url=url,
+            screenshot_path=shot,
+            data=data,
+        )
+
+    def _execute() -> AdapterResult:
+        browser_runtime._ensure_browser_thread(account)  # noqa: SLF001
+        page = browser_runtime._find_or_open_page(base_url, service_key)  # noqa: SLF001
+        page.bring_to_front()
+        if _is_generating(page, cfg.get("generating_selectors", [])):
+            return _paused(
+                "STILL_STREAMING",
+                f"{spec.display_name} is still generating — not sending semantic patch prompt.",
+                page,
+                {"started_streaming": True},
+            )
+        prev_text = _latest_response_text(page, cfg.get("response_selectors", []))
+        err_kind = _detect_limit_or_error(prev_text) if prev_text else None
+        if err_kind:
+            return _paused(err_kind, f"{spec.display_name} shows {err_kind}; skipping semantic patch.", page)
+
+        inp = _find_visible(page, cfg.get("input_selectors", []), timeout_ms=2500)
+        if inp is None:
+            return _paused("UI_CHANGED", f"Could not find prompt box in open {spec.display_name} tab.", page)
+        if not _type_prompt_safely(page, inp, prompt_text):
+            return _paused("INPUT_FAILED", f"Could not paste semantic patch prompt into {spec.display_name}.", page)
+        sent_ok, stopped = _wait_and_click_send(page, cfg, inp, prompt_text, had_attachments=False)
+        if stopped:
+            return _paused("STOPPED_BY_USER", "Stopped by user before sending semantic patch.", page)
+        if not sent_ok:
+            return _paused("SEND_FAILED", f"Could not click Send for semantic patch in {spec.display_name}.", page)
+
+        browser_runtime._record_account_activity(account.account_key)  # noqa: SLF001
+        poll = _poll_for_chat_response(
+            page,
+            cfg,
+            account,
+            service_key,
+            spec,
+            prev_text=prev_text,
+            wait_sec=int(max_wait_sec),
+            adaptive={"image_count": 0, "upload_wait_sec": 0, "response_wait_sec": int(max_wait_sec)},
+            phase_label="patching_json",
+            message_prefix="Patching fields in",
+        )
+        if poll["outcome"] == "STOPPED":
+            return _paused("STOPPED_BY_USER", "Stopped by user while waiting for semantic patch.", page)
+        if poll["outcome"] == "ALERT_ERROR":
+            return _paused(str(poll["error_kind"]), f"{spec.display_name} reported {poll['error_kind']} during patch.", page)
+
+        latest = str(poll.get("latest") or "").strip()
+        if not latest or latest == prev_text:
+            return _paused(
+                "EXTRACTION_TIMEOUT",
+                f"Did not receive a new patch reply from {spec.display_name}.",
+                page,
+                {"started_streaming": bool(poll.get("still_generating"))},
+            )
+        shot = browser_runtime._save_screenshot(page, account.account_key, service_key)  # noqa: SLF001
+        return AdapterResult(
+            status="SUCCEEDED",
+            message=f"Received targeted semantic patch from {spec.display_name}.",
+            external_url=page.url,
+            screenshot_path=shot,
+            data={"account_key": account.account_key, "response_text": latest},
+        )
+
+    try:
+        return browser_runtime._run(_execute, timeout=max_wait_sec + 45.0)  # noqa: SLF001
+    finally:
+        _set_run_state(running=False, phase="idle", message="", stop_requested=False)

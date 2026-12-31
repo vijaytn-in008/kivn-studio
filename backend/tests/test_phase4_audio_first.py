@@ -148,11 +148,11 @@ def test_kokoro_audio_first_preprocessing_caching_speed_fit_and_silent_flow(phas
 
     def fake_synth(*, text: str, output_wav: Path, voice: str, speed: float, pronunciations=None, **_kw):
         synth_calls.append((voice, round(speed, 2), text))
-        # Scene 1 at base speed 0.98 overshoots 5.0s slightly (5.4s <= 12%), fits cleanly at adjusted speed (>=1.05x)!
-        if "forty five degrees" in text and speed < 1.02:
-            dur = 5.4
+        # Scene 1 at base speed 0.98 overshoots 5.0s gently (5.15s <= 6%), fits cleanly within 1.02x cap!
+        if "forty five degrees" in text and speed < 1.0:
+            dur = 5.15
         elif "WAY TOO LONG" in text:
-            dur = 8.5  # >12% overshoot -> flags OVER_NEEDS_TRIM
+            dur = 8.5  # >6% overshoot -> flags OVER_NEEDS_TRIM
         else:
             dur = 3.2
         _make_sine_wav(output_wav, dur)
@@ -162,7 +162,7 @@ def test_kokoro_audio_first_preprocessing_caching_speed_fit_and_silent_flow(phas
     assert res1["voice_id"] == "am_onyx"
     assert res1["all_fit"] is True
     assert res1["scenes"][0]["fit_status"] == "FITS_ADJUSTED"
-    assert 1.0 < res1["scenes"][0]["speed_used"] <= 1.08
+    assert 0.98 < res1["scenes"][0]["speed_used"] <= 1.02
     assert Path(settings.data_dir / "projects" / str(proj.id) / "audio" / "timing.json").exists()
     assert Path(settings.data_dir / res1["voiceover_master_path"]).exists()
 

@@ -39,9 +39,12 @@ from app.packet_service import (
     VALID_MUSIC_ENVELOPES,
     VALID_PACING_MODES,
     VALID_SOURCE_TYPES,
+    apply_targeted_semantic_patch,
+    build_allowed_patch_map,
     build_monochrome_thumbnail_prompt,
     build_packet_generation_prompt,
     build_schema_repair_prompt,
+    build_targeted_semantic_patch_prompt,
     build_tighten_timing_prompt,
     extract_json_object,
     get_or_build_packet_record,
@@ -154,7 +157,12 @@ def _serialize_packet(db: Session, pkt: ProductionPacket) -> dict[str, Any]:
         ],
         "credit_summary": reval["credit_summary"],
         "timing_validation": reval["timing_validation"],
-        "validation": {"valid": reval["valid"], "errors": reval["errors"], "warnings": reval["warnings"]},
+        "validation": {
+            "valid": reval["valid"],
+            "errors": reval["errors"],
+            "warnings": reval["warnings"],
+            "validation_issues": reval.get("validation_issues") or [],
+        },
         "tighten_timing_prompt": build_tighten_timing_prompt(reval["scenes"], reval["timing_validation"]),
         "generator_service": pkt.generator_service,
         "generator_account": pkt.generator_account,
@@ -310,7 +318,9 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
 
     # Attempt 1 parse + validate
     parse_errors: list[str] = []
+    syntax_failed = False
     validated: dict[str, Any] | None = None
+    parsed_obj: dict[str, Any] | None = None
     try:
         parsed_obj = extract_json_object(raw_text)
         validated = validate_packet_payload(
@@ -323,27 +333,28 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
         if not validated["valid"]:
             parse_errors = list(validated["errors"])
     except Exception as exc:  # noqa: BLE001
+        syntax_failed = True
         parse_errors = [str(exc)]
 
-    # 1 automatic schema-repair retry when AI returned invalid JSON/schema and not manual paste
-    # (Skip if the browser runner already executed its 1x same-tab repair!)
-    if parse_errors and not payload.raw_json_override and not repaired_once:
+    # Stage A: 1 automatic JSON syntax/top-level-key repair ONLY when syntax parsing failed
+    # (Skip if browser runner already executed its 1x same-tab syntax repair!)
+    if syntax_failed and not payload.raw_json_override and not repaired_once:
         repaired_once = True
         repair_prompt = build_schema_repair_prompt(raw_text, parse_errors)
         try:
             rep_res = adapters[chosen_service](repair_prompt, account_key=chosen_account)
             if rep_res.status == "SUCCEEDED":
                 raw_text = str((rep_res.data or {}).get("response_text") or "")
-                parsed_obj2 = extract_json_object(raw_text)
-                validated2 = validate_packet_payload(
-                    parsed_obj2,
+                parsed_obj = extract_json_object(raw_text)
+                validated = validate_packet_payload(
+                    parsed_obj,
                     db=db,
                     channel_id=project.channel_id,
                     video_format=project.format,
                     target_total_sec=project.target_duration_sec,
                 )
-                validated = validated2
-                parse_errors = [] if validated2["valid"] else list(validated2["errors"])
+                syntax_failed = False
+                parse_errors = [] if validated["valid"] else list(validated["errors"])
         except Exception as exc:  # noqa: BLE001
             parse_errors.append(f"Auto-repair failed: {exc}")
 
@@ -357,6 +368,7 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
             },
         )
 
+    # Save the valid draft IMMEDIATELY so nothing Claude produced is ever lost
     reopen_gate_on_edit(db, project_id, gate="gate1", reason="Regenerated Production Packet")
     pkt.concept = validated["concept"]
     pkt.full_script = validated["full_script"]
@@ -371,21 +383,188 @@ def generate_production_packet(project_id: int, payload: GeneratePacketIn, db: S
     pkt.repaired_once = repaired_once
     pkt.raw_json = raw_text
     sync_packet_to_project_tables(db, pkt, project)
+    db.commit()
+    db.refresh(pkt)
+
+    # Stage B: Targeted same-tab semantic field-patch repair (max 1, hard errors ONLY, strict allowlist merge)
+    patched_fields: list[str] = []
+    semantic_patch_attempted = False
+    hard_issues = list(validated.get("validation_issues") or [])
+    if hard_issues and not payload.raw_json_override:
+        semantic_patch_attempted = True
+        patch_res = _run_targeted_semantic_patch(
+            db=db,
+            project=project,
+            pkt=pkt,
+            validated=validated,
+            service_key=chosen_service,
+            account_key=chosen_account,
+        )
+        patched_fields = list(patch_res.get("applied_fields") or [])
+        validated = patch_res["validated"]
+
     db.add(
         AgentLog(
             project_id=project_id,
             level="INFO" if validated["valid"] else "WARNING",
             adapter=f"{used_service}_packet_generator",
-            message=f"Saved Production Packet ({len(validated['scenes'])} scenes, {validated['credit_summary']['total_flow_credits']} Flow credits, repaired={repaired_once}).",
+            message=(
+                f"Saved Production Packet ({len(validated['scenes'])} scenes, "
+                f"{validated['credit_summary']['total_flow_credits']} Flow credits, "
+                f"repaired={repaired_once}, patched={len(patched_fields)})."
+            ),
         )
     )
     db.commit()
     db.refresh(pkt)
+    status_label = (
+        f"{used_service.upper()} (auto-patched {len(patched_fields)} issue{'s' if len(patched_fields) != 1 else ''})"
+        if patched_fields
+        else (f"{used_service.upper()} (auto-repaired)" if repaired_once else used_service.upper())
+    )
     return {
         "status": "SUCCEEDED",
         "repaired_once": repaired_once,
+        "semantic_patch_attempted": semantic_patch_attempted,
+        "patched_count": len(patched_fields),
+        "patched_fields": patched_fields,
+        "status_label": status_label,
         "valid": validated["valid"],
         "errors": validated["errors"],
+        "packet": _serialize_packet(db, pkt),
+    }
+
+
+def _run_targeted_semantic_patch(
+    *,
+    db: Session,
+    project: Project,
+    pkt: ProductionPacket,
+    validated: dict[str, Any],
+    service_key: str,
+    account_key: str | None,
+) -> dict[str, Any]:
+    """Run at most 1 tiny same-tab patch prompt and merge strictly via Python allowlist."""
+    from app.adapters.web_chat_runner import run_same_tab_followup_prompt
+
+    issues = list(validated.get("validation_issues") or [])
+    if not issues:
+        return {"status": "NO_ERRORS", "applied_fields": [], "validated": validated, "message": "No hard validation errors to patch."}
+
+    packet_dict = {
+        "concept": dict(pkt.concept or {}),
+        "script": dict(pkt.full_script or {}),
+        "scenes": list(pkt.scenes_json or []),
+        "thumbnail_prompt": pkt.thumbnail_prompt or "",
+        "seo": dict(pkt.seo_json or {}),
+        "music_direction": dict(pkt.music_direction_json or {}),
+    }
+    allowed_map = build_allowed_patch_map(issues)
+    if not allowed_map.get("scenes") and not allowed_map.get("packet"):
+        return {"status": "NO_PATCHABLE_FIELDS", "applied_fields": [], "validated": validated, "message": "Errors require manual adjustment (e.g., scene count or credit cap)."}
+
+    patch_prompt = build_targeted_semantic_patch_prompt(packet_dict, issues)
+    adapter_dirs = {
+        "claude": Path(claude_adapter.__file__).parent,
+        "chatgpt": Path(chatgpt_adapter.__file__).parent,
+        "gemini": Path(gemini_adapter.__file__).parent,
+    }
+    target_svc = service_key if service_key in adapter_dirs else "claude"
+    try:
+        res = run_same_tab_followup_prompt(
+            service_key=target_svc,
+            adapter_dir=adapter_dirs[target_svc],
+            prompt_text=patch_prompt,
+            account_key=account_key,
+            max_wait_sec=90,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "PAUSED_FOR_HUMAN", "applied_fields": [], "validated": validated, "message": f"Patch skipped: {exc}"}
+
+    if res.status != "SUCCEEDED":
+        return {"status": res.status, "pause_reason": res.pause_reason, "applied_fields": [], "validated": validated, "message": res.message}
+
+    patch_raw = str((res.data or {}).get("response_text") or "")
+    try:
+        patch_obj = extract_json_object(patch_raw)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "PAUSED_FOR_HUMAN", "pause_reason": "INCOMPLETE_JSON", "applied_fields": [], "validated": validated, "message": f"Patch JSON could not be parsed: {exc}"}
+
+    merged, applied = apply_targeted_semantic_patch(packet_dict, patch_obj, allowed_map)
+    if not applied:
+        return {"status": "PAUSED_FOR_HUMAN", "pause_reason": "NO_ALLOWED_CHANGES", "applied_fields": [], "validated": validated, "message": "Patch contained no allowlisted fixes."}
+
+    revalidated = validate_packet_payload(
+        merged,
+        db=db,
+        channel_id=project.channel_id,
+        video_format=project.format,
+        target_total_sec=project.target_duration_sec,
+    )
+    pkt.concept = revalidated["concept"]
+    pkt.full_script = revalidated["full_script"]
+    pkt.scenes_json = revalidated["scenes"]
+    pkt.thumbnail_prompt = revalidated["thumbnail_prompt"]
+    pkt.seo_json = revalidated["seo"]
+    pkt.music_direction_json = revalidated["music_direction"]
+    pkt.credit_summary = revalidated["credit_summary"]
+    pkt.timing_validation = revalidated["timing_validation"]
+    sync_packet_to_project_tables(db, pkt, project)
+    db.commit()
+    db.refresh(pkt)
+    return {
+        "status": "SUCCEEDED" if revalidated["valid"] else "PARTIAL",
+        "applied_fields": applied,
+        "validated": revalidated,
+        "message": f"Patched {len(applied)} field(s): {', '.join(applied[:6])}",
+    }
+
+
+class PatchErrorsIn(BaseModel):
+    service_key: str | None = None
+    account_key: str | None = None
+
+
+@router.post("/projects/{project_id}/patch-validation-errors")
+def patch_packet_validation_errors(project_id: int, payload: PatchErrorsIn, db: Session = Depends(get_db)):
+    """1-click targeted same-tab semantic patch for an already-saved Gate 1 draft (never regenerates full packet)."""
+    project = db.query(Project).filter_by(id=project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    pkt = get_or_build_packet_record(db, project_id)
+    validated = validate_packet_payload(
+        {
+            "concept": pkt.concept or {},
+            "script": pkt.full_script or {},
+            "scenes": pkt.scenes_json or [],
+            "thumbnail_prompt": pkt.thumbnail_prompt or "",
+            "seo": pkt.seo_json or {},
+            "music_direction": pkt.music_direction_json or {},
+        },
+        db=db,
+        channel_id=project.channel_id,
+        video_format=project.format,
+        target_total_sec=project.target_duration_sec,
+    )
+    if validated["valid"]:
+        return {"status": "NO_ERRORS", "patched_count": 0, "patched_fields": [], "message": "Packet already has zero hard validation errors.", "packet": _serialize_packet(db, pkt)}
+
+    chosen_service = (payload.service_key or pkt.generator_service or "claude").strip().lower()
+    chosen_account = (payload.account_key or pkt.generator_account or "").strip() or None
+    out = _run_targeted_semantic_patch(
+        db=db,
+        project=project,
+        pkt=pkt,
+        validated=validated,
+        service_key=chosen_service,
+        account_key=chosen_account,
+    )
+    return {
+        "status": out["status"],
+        "pause_reason": out.get("pause_reason"),
+        "patched_count": len(out.get("applied_fields") or []),
+        "patched_fields": out.get("applied_fields") or [],
+        "message": out.get("message", ""),
         "packet": _serialize_packet(db, pkt),
     }
 

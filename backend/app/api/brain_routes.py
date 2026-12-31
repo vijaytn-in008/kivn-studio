@@ -23,6 +23,7 @@ from app.brain_service import (
     build_gemini_discovery_prompt,
     check_asset_cooldown,
     check_idea_repetition,
+    format_flow_music_json_prompt,
     decide_memory_event,
     duplicate_project_error_payload,
     find_duplicate_project,
@@ -216,7 +217,14 @@ def _serialize_brain(db: Session, brain: ChannelBrain) -> dict[str, Any]:
             }
             for m in music_tracks
         ],
-        "music_presets": DEFAULT_CALKITH_MUSIC_PRESETS if is_calkith else [],
+        "music_presets": (
+            [
+                {**p, "json_prompt": format_flow_music_json_prompt(p)}
+                for p in DEFAULT_CALKITH_MUSIC_PRESETS
+            ]
+            if is_calkith
+            else []
+        ),
         "memory": [
             {
                 "id": ev.id,
@@ -710,8 +718,25 @@ def generate_music_preset_in_flow(
     )
     if not payload.prompt_text.strip():
         raise HTTPException(status_code=400, detail="prompt_text is required.")
+    paste_prompt = payload.prompt_text.strip()
+    import json as _json
+
     try:
-        res = open_flow_music_in_browser(prompt_text=payload.prompt_text.strip(), account_key=acct_key)
+        parsed_p = _json.loads(paste_prompt)
+        is_music_json = isinstance(parsed_p, dict) and "vocals" in parsed_p and "dynamic_arc" in parsed_p
+    except (TypeError, ValueError):
+        is_music_json = False
+    if not is_music_json:
+        paste_prompt = format_flow_music_json_prompt(
+            {
+                "title": payload.title,
+                "mood": payload.mood,
+                "bpm": payload.bpm,
+                "prompt": paste_prompt,
+            }
+        )
+    try:
+        res = open_flow_music_in_browser(prompt_text=paste_prompt, account_key=acct_key)
     except AccountAccessDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {

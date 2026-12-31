@@ -317,7 +317,7 @@ class FlowMusicRunIn(BaseModel):
 def generate_in_flow_music(project_id: int, payload: FlowMusicRunIn, db: Session = Depends(get_db)):
     """Open Google Flow Music with instrumental prompt pasted & register pending Music Library metadata."""
     from app.adapters.flow_music.adapter import open_flow_music_in_browser
-    from app.brain_service import get_or_seed_channel_brain, normalize_ai_routing
+    from app.brain_service import format_flow_music_json_prompt, get_or_seed_channel_brain, normalize_ai_routing
     from app.browser.runtime import AccountAccessDenied
     from app.inbox_service import set_active_flow_target
     from app.models import AppSetting
@@ -328,6 +328,20 @@ def generate_in_flow_music(project_id: int, payload: FlowMusicRunIn, db: Session
     built = build_google_flow_music_prompt(project_id, db)
     prompt_txt = (payload.custom_prompt or "").strip() or built["prompt"]
     mood = (payload.mood or "").strip() or built["mood"]
+    try:
+        parsed_m = json.loads(prompt_txt)
+        is_music_json = isinstance(parsed_m, dict) and "vocals" in parsed_m and "dynamic_arc" in parsed_m
+    except (TypeError, ValueError):
+        is_music_json = False
+    if not is_music_json:
+        prompt_txt = format_flow_music_json_prompt(
+            {
+                "mood": mood,
+                "bpm": payload.bpm or built["bpm"],
+                "prompt": prompt_txt,
+            },
+            duration_sec=int(project.target_duration_sec or 40),
+        )
 
     brain = get_or_seed_channel_brain(db, project.channel_id)
     music_route = normalize_ai_routing(brain.ai_routing).get("music", {})
@@ -1770,6 +1784,26 @@ def auto_assemble_from_timing(
     fade_in_sec = float(audio_prof.get("fade_in_sec") or 0.25)
     fade_out_sec = float(audio_prof.get("fade_out_sec") or 1.2)
 
+    # Optional top-left corner `X` / `✓` badges synced strictly to scene audio start/end
+    corner_badges: list[dict[str, Any]] = []
+    if bool(editing_prof.get("corner_mark_badges_enabled", True)):
+        from app.adapters.video_editor.ass_captions import render_corner_mark_png
+
+        frames_dir = _proj_dir(project_id, "frames")
+        mark_cache: dict[str, Path] = {}
+        for t_item in timing_data.get("scenes") or []:
+            s_no = int(t_item.get("scene_number") or 0)
+            p_item = pkt_scenes.get(s_no) or {}
+            mark = str(t_item.get("visual_mark") or p_item.get("visual_mark") or "none").strip().lower()
+            if mark not in ("x_wrong", "check_correct"):
+                continue
+            if mark not in mark_cache:
+                mark_cache[mark] = render_corner_mark_png(frames_dir / f"corner_{mark}.png", mark=mark, size=96)
+            st_sec = round(float(t_item.get("start_ms") or 0) / 1000.0, 3)
+            en_sec = round(float(t_item.get("end_ms") or 0) / 1000.0, 3)
+            if en_sec > st_sec:
+                corner_badges.append({"path": mark_cache[mark], "start_sec": st_sec, "end_sec": en_sec, "mark": mark})
+
     out_mp4 = _proj_dir(project_id, "renders") / f"auto_{_utcnow().strftime('%Y%m%d_%H%M%S')}.mp4"
     res = FFmpegVideoEditor().render(
         RenderRequest(
@@ -1783,6 +1817,7 @@ def auto_assemble_from_timing(
             subtitle_path=ass_path,
             hud_overlay_path=hud_path,
             logo_path=logo_path,
+            corner_badges=corner_badges,
             intro_path=None,
             outro_path=outro_path,
             transition_fade_sec=cut_sec,

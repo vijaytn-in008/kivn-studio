@@ -172,10 +172,28 @@ def _looks_like_placeholder_dict(obj: dict[str, Any]) -> bool:
     return False
 
 
+_SMART_QUOTE_TRANS = str.maketrans(
+    {
+        "\u201c": '"',  # “
+        "\u201d": '"',  # ”
+        "\u201e": '"',  # „
+        "\u201f": '"',  # ‟
+        "\u2018": "'",  # ‘
+        "\u2019": "'",  # ’
+    }
+)
+
+
+def normalize_json_quotes(text: str) -> str:
+    """Replace typographic curly quotes emitted by web chat UIs with straight ASCII quotes."""
+    return (text or "").translate(_SMART_QUOTE_TRANS)
+
+
 def _scan_balanced_json_candidates(blob: str) -> list[tuple[str, dict[str, Any]]]:
     """Return list of (raw_json_str, parsed_dict) for every valid balanced top-level JSON object."""
     if not blob or "{" not in blob:
         return []
+    blob = normalize_json_quotes(blob)
     found: list[tuple[str, dict[str, Any]]] = []
     n = len(blob)
     i = 0
@@ -278,7 +296,7 @@ def validate_inbound_json_contract(raw_text: str, stage_key: str) -> dict[str, A
     if not contract:
         raise ValueError(f"Unknown AI stage contract '{stage_key}'.")
 
-    text = (raw_text or "").strip()
+    text = normalize_json_quotes((raw_text or "").strip())
     if not text:
         return {
             "ok": False,

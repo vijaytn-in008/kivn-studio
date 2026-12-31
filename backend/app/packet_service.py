@@ -69,8 +69,10 @@ def _utcnow() -> datetime:
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Parse strict JSON object from fenced or raw LLM output."""
-    raw = (raw_text or "").strip()
+    """Parse strict JSON object from fenced or raw LLM output (normalizing smart/curly quotes)."""
+    from app.ai_contract import normalize_json_quotes
+
+    raw = normalize_json_quotes((raw_text or "").strip())
     if not raw:
         raise ValueError("Empty response text; expected Production Packet JSON object.")
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
@@ -254,6 +256,28 @@ def validate_packet_payload(
 
     errors: list[str] = []
     warnings: list[str] = []
+    validation_issues: list[dict[str, Any]] = []
+
+    def _add_issue(
+        *,
+        scope: str,
+        field_name: str,
+        message: str,
+        invalid_value: Any = None,
+        allowed_values: list[str] | None = None,
+        scene_number: int | None = None,
+    ) -> None:
+        errors.append(message)
+        validation_issues.append(
+            {
+                "scope": scope,
+                "scene_number": scene_number,
+                "field_name": field_name,
+                "invalid_value": invalid_value,
+                "allowed_values": list(allowed_values or []),
+                "message": message,
+            }
+        )
 
     concept_raw = raw.get("concept") if isinstance(raw.get("concept"), dict) else {}
     concept = {
@@ -268,9 +292,9 @@ def validate_packet_payload(
         ).strip(),
     }
     if not concept["title"]:
-        errors.append("Missing `concept.title`.")
+        _add_issue(scope="packet", field_name="concept.title", message="Missing `concept.title`.")
     if not concept["hook"]:
-        errors.append("Missing `concept.hook`.")
+        _add_issue(scope="packet", field_name="concept.hook", message="Missing `concept.hook`.")
 
     script_raw = raw.get("script") or raw.get("full_script") or {}
     if not isinstance(script_raw, dict):
@@ -290,7 +314,14 @@ def validate_packet_payload(
         scene_num = int(sc_raw.get("scene_number") or idx)
         source_type = str(sc_raw.get("source_type") or "google_flow").strip().lower()
         if source_type not in VALID_SOURCE_TYPES:
-            errors.append(f"Scene {scene_num}: invalid `source_type` '{source_type}'. Allowed: {VALID_SOURCE_TYPES}.")
+            _add_issue(
+                scope="scene",
+                scene_number=scene_num,
+                field_name="source_type",
+                invalid_value=source_type,
+                allowed_values=list(VALID_SOURCE_TYPES),
+                message=f"Scene {scene_num}: invalid `source_type` '{source_type}'. Allowed: {VALID_SOURCE_TYPES}.",
+            )
             source_type = "google_flow"
 
         layout_ref = str(sc_raw.get("character_layout_ref") or "side_profile").strip()
@@ -338,8 +369,13 @@ def validate_packet_payload(
         import re as _re_orb
         orb_deg_m = _re_orb.search(r"orbit.*?(1\d{2}|[2-9]\d{2}|9[1-9])", raw_cam_move)
         if orb_deg_m:
-            errors.append(
-                f"Scene {scene_num}: single-clip orbital movement '{raw_cam_move}' exceeds 90° limit (causes limb morphing). Max allowed: 90°."
+            _add_issue(
+                scope="scene",
+                scene_number=scene_num,
+                field_name="camera_movement",
+                invalid_value=raw_cam_move,
+                allowed_values=list(VALID_CAMERA_MOVEMENTS),
+                message=f"Scene {scene_num}: single-clip orbital movement '{raw_cam_move}' exceeds 90° limit (causes limb morphing). Max allowed: 90°.",
             )
             cam_movement = "locked_static"
         elif raw_cam_move not in VALID_CAMERA_MOVEMENTS:
@@ -370,22 +406,39 @@ def validate_packet_payload(
 
         if is_teaching:
             if not cam_angle or (allowed_angles and cam_angle not in allowed_angles and cam_angle not in VALID_CAMERA_START_END_ANGLES):
-                errors.append(
-                    f"Scene {scene_num}: `camera_angle` ('{cam_angle}') must match Camera Angle Matrix {sorted(allowed_angles)}."
+                _add_issue(
+                    scope="scene",
+                    scene_number=scene_num,
+                    field_name="camera_angle",
+                    invalid_value=cam_angle,
+                    allowed_values=sorted(allowed_angles),
+                    message=f"Scene {scene_num}: `camera_angle` ('{cam_angle}') must match Camera Angle Matrix {sorted(allowed_angles)}.",
                 )
             if not start_pos:
-                errors.append(f"Scene {scene_num}: missing `start_position` follow-along cue.")
+                _add_issue(scope="scene", scene_number=scene_num, field_name="start_position", invalid_value="", message=f"Scene {scene_num}: missing `start_position` follow-along cue.")
             if not end_pos:
-                errors.append(f"Scene {scene_num}: missing `end_position` follow-along cue.")
+                _add_issue(scope="scene", scene_number=scene_num, field_name="end_position", invalid_value="", message=f"Scene {scene_num}: missing `end_position` follow-along cue.")
             if not tempo_cue:
-                errors.append(f"Scene {scene_num}: missing `tempo_cue` (e.g. '2-1-1 TEMPO').")
+                _add_issue(scope="scene", scene_number=scene_num, field_name="tempo_cue", invalid_value="", message=f"Scene {scene_num}: missing `tempo_cue` (e.g. '2-1-1 TEMPO').")
             if not muscles:
-                errors.append(f"Scene {scene_num}: `active_muscles_11_group` needs at least 1 muscle group from our 11-group map.")
+                _add_issue(
+                    scope="scene",
+                    scene_number=scene_num,
+                    field_name="active_muscles_11_group",
+                    invalid_value=muscles,
+                    allowed_values=sorted(allowed_muscles),
+                    message=f"Scene {scene_num}: `active_muscles_11_group` needs at least 1 muscle group from our 11-group map.",
+                )
             else:
                 bad_muscles = [m for m in muscles if m not in allowed_muscles]
                 if bad_muscles:
-                    errors.append(
-                        f"Scene {scene_num}: unknown muscle group(s) {bad_muscles}. Valid 11 groups: {sorted(allowed_muscles)}."
+                    _add_issue(
+                        scope="scene",
+                        scene_number=scene_num,
+                        field_name="active_muscles_11_group",
+                        invalid_value=muscles,
+                        allowed_values=sorted(allowed_muscles),
+                        message=f"Scene {scene_num}: unknown muscle group(s) {bad_muscles}. Valid 11 groups: {sorted(allowed_muscles)}.",
                     )
 
         target_sec = max(1.0, float(sc_raw.get("target_duration_sec") or sc_raw.get("duration_sec") or 5.0))
@@ -439,12 +492,28 @@ def validate_packet_payload(
             music_envelope = "REDUCE"
 
         VALID_MUSIC_CUES = ("SUDDEN_HIT", "SUBTLE_BED", "MUTE_DROP", "ELEVATE_SWELL")
-        VALID_VOICE_TONES = ("HOOK_PUNCH", "EMPATHETIC_MISTAKE", "SLOW_TEACH", "BREAKTHROUGH_LIFT", "WARM_CLOSE")
+        VALID_VOICE_TONES = (
+            "HOOK_PUNCH",
+            "EMPATHETIC_MISTAKE",
+            "MIDDLE_EXPLAIN",
+            "SLOW_TEACH",
+            "BREAKTHROUGH_LIFT",
+            "WARM_CLOSE",
+        )
+        VALID_VISUAL_MARKS = ("none", "x_wrong", "check_correct", "x_vs_check")
+        VALID_PAIN_STYLES = ("none", "red_joint_ring", "red_pinch_lines")
+        VALID_MUSCLE_HL = ("amber_tension", "none")
+        VALID_CAPTION_ROLES = ("neutral", "mistake_pain", "correct_fix", "muscle_focus")
 
         raw_music_cue = str(sc_raw.get("music_cue") or "").upper().strip()
         if raw_music_cue and raw_music_cue not in VALID_MUSIC_CUES:
-            errors.append(
-                f"Scene {scene_num} has invalid `music_cue` '{raw_music_cue}' (allowed: {', '.join(VALID_MUSIC_CUES)})."
+            _add_issue(
+                scope="scene",
+                scene_number=scene_num,
+                field_name="music_cue",
+                invalid_value=raw_music_cue,
+                allowed_values=list(VALID_MUSIC_CUES),
+                message=f"Scene {scene_num} has invalid `music_cue` '{raw_music_cue}' (allowed: {', '.join(VALID_MUSIC_CUES)}).",
             )
             music_cue = "SUBTLE_BED"
         elif not raw_music_cue:
@@ -457,9 +526,47 @@ def validate_packet_payload(
         if raw_vt in VALID_VOICE_TONES:
             voice_tone_key = raw_vt
         else:
-            voice_tone_key = "HOOK_PUNCH" if scene_num == 1 else ("WARM_CLOSE" if scene_num == len(scenes_in) else "SLOW_TEACH")
-            if raw_vt and raw_vt.isalpha():
-                warnings.append(f"Scene {scene_num} `voice_tone` '{raw_vt}' normalized to {voice_tone_key}.")
+            voice_tone_key = "HOOK_PUNCH" if scene_num == 1 else ("WARM_CLOSE" if scene_num == len(scenes_in) else "MIDDLE_EXPLAIN")
+            if raw_vt and raw_vt not in VALID_VOICE_TONES:
+                if raw_vt.replace("_", "").isalpha():
+                    warnings.append(f"Scene {scene_num} `voice_tone` '{raw_vt}' normalized to {voice_tone_key}.")
+
+        raw_pause = sc_raw.get("pause_after_sec")
+        pause_after_sec: float | None = None
+        if raw_pause is not None and str(raw_pause).strip() != "":
+            try:
+                pause_after_sec = round(max(0.18, min(0.50, float(raw_pause))), 2)
+            except (TypeError, ValueError):
+                pause_after_sec = None
+
+        raw_emph = sc_raw.get("emphasis_words") or []
+        if isinstance(raw_emph, str):
+            emphasis_words = [w.strip() for w in raw_emph.split(",") if w.strip()][:2]
+        elif isinstance(raw_emph, list):
+            emphasis_words = [str(w).strip() for w in raw_emph if str(w).strip()][:2]
+        else:
+            emphasis_words = []
+
+        # Backward-compatible optional visual cue & highlight fields (never break older packets)
+        raw_mark = str(sc_raw.get("visual_mark") or "none").strip().lower()
+        visual_mark = raw_mark if raw_mark in VALID_VISUAL_MARKS else "none"
+        raw_bone_zone = sc_raw.get("bone_pain_zone")
+        bone_pain_zone = str(raw_bone_zone).strip()[:80] if (raw_bone_zone and str(raw_bone_zone).strip()) else None
+        raw_pain_style = str(sc_raw.get("pain_highlight_style") or ("red_joint_ring" if bone_pain_zone else "none")).strip().lower()
+        pain_highlight_style = raw_pain_style if raw_pain_style in VALID_PAIN_STYLES else "none"
+        raw_muscle_hl = str(sc_raw.get("muscle_highlight_color") or "amber_tension").strip().lower()
+        muscle_highlight_color = raw_muscle_hl if raw_muscle_hl in VALID_MUSCLE_HL else "amber_tension"
+        raw_cap_role = str(sc_raw.get("caption_color_role") or "").strip().lower()
+        if raw_cap_role in VALID_CAPTION_ROLES:
+            caption_color_role = raw_cap_role
+        elif visual_mark == "x_wrong" or bone_pain_zone or voice_tone_key == "EMPATHETIC_MISTAKE":
+            caption_color_role = "mistake_pain"
+        elif visual_mark == "check_correct" or voice_tone_key == "BREAKTHROUGH_LIFT":
+            caption_color_role = "correct_fix"
+        elif voice_tone_key == "MIDDLE_EXPLAIN":
+            caption_color_role = "muscle_focus"
+        else:
+            caption_color_role = "neutral"
 
         # Structured 9-field plain-English Exercise Biomechanics & Sketch Art Cue
         BIOMECH_FIELDS = (
@@ -492,37 +599,74 @@ def validate_packet_payload(
             emotion_intensity = "moderate"
         if allowed_emotions:
             if not emotion_state:
-                errors.append(
-                    f"Scene {scene_num} is missing required `emotion_state` (choose from: {', '.join(allowed_emotions)})."
+                _add_issue(
+                    scope="scene",
+                    scene_number=scene_num,
+                    field_name="emotion_state",
+                    invalid_value="",
+                    allowed_values=list(allowed_emotions),
+                    message=f"Scene {scene_num} is missing required `emotion_state` (choose from: {', '.join(allowed_emotions)}).",
                 )
             elif emotion_state not in allowed_emotions:
-                errors.append(
-                    f"Scene {scene_num} has invalid `emotion_state` '{emotion_state}' (allowed: {', '.join(allowed_emotions)})."
+                _add_issue(
+                    scope="scene",
+                    scene_number=scene_num,
+                    field_name="emotion_state",
+                    invalid_value=emotion_state,
+                    allowed_values=list(allowed_emotions),
+                    message=f"Scene {scene_num} has invalid `emotion_state` '{emotion_state}' (allowed: {', '.join(allowed_emotions)}).",
                 )
 
         # Smart Prop validation: props_in_scene required ([] allowed for pure bodyweight/floor/wall drills)
         prop_cards = normalize_props_library(brain.props_library_json, is_calkith=is_calkith_ch)
         props_by_key = {p["prop_key"]: p for p in prop_cards}
+        active_prop_keys = [p["prop_key"] for p in prop_cards if p.get("is_active", True)]
         raw_props = sc_raw.get("props_in_scene")
         if raw_props is None:
             props_in_scene: list[str] = []
             if prop_cards:
-                errors.append(
-                    f"Scene {scene_num} is missing required `props_in_scene` (use [] for pure bodyweight drills)."
+                _add_issue(
+                    scope="scene",
+                    scene_number=scene_num,
+                    field_name="props_in_scene",
+                    invalid_value=None,
+                    allowed_values=active_prop_keys,
+                    message=f"Scene {scene_num} is missing required `props_in_scene` (use [] for pure bodyweight drills).",
                 )
         elif isinstance(raw_props, list):
             props_in_scene = [str(pk).strip().lower() for pk in raw_props if str(pk).strip()]
         else:
             props_in_scene = []
-            errors.append(f"Scene {scene_num} `props_in_scene` must be an array of prop_key strings.")
+            _add_issue(
+                scope="scene",
+                scene_number=scene_num,
+                field_name="props_in_scene",
+                invalid_value=raw_props,
+                allowed_values=active_prop_keys,
+                message=f"Scene {scene_num} `props_in_scene` must be an array of prop_key strings.",
+            )
         if len(props_in_scene) > 2:
             warnings.append(f"Scene {scene_num} selects {len(props_in_scene)} props; recommend max 2 props per scene.")
         for pk in props_in_scene:
             pc = props_by_key.get(pk)
             if not pc:
-                errors.append(f"Scene {scene_num} references unknown prop '{pk}'.")
+                _add_issue(
+                    scope="scene",
+                    scene_number=scene_num,
+                    field_name="props_in_scene",
+                    invalid_value=props_in_scene,
+                    allowed_values=active_prop_keys,
+                    message=f"Scene {scene_num} references unknown prop '{pk}'.",
+                )
             elif not pc.get("is_active", True):
-                errors.append(f"Scene {scene_num} references inactive prop '{pk}'.")
+                _add_issue(
+                    scope="scene",
+                    scene_number=scene_num,
+                    field_name="props_in_scene",
+                    invalid_value=props_in_scene,
+                    allowed_values=active_prop_keys,
+                    message=f"Scene {scene_num} references inactive prop '{pk}'.",
+                )
             elif not pc.get("reference_image_asset_id"):
                 warnings.append(f"Scene {scene_num} prop '{pk}' has no uploaded reference image yet.")
 
@@ -565,6 +709,13 @@ def validate_packet_payload(
             "content_focus": content_focus,
             "voice_tone": voice_tone_key if "voice_tone_key" in locals() else voice_tone,
             "voice_tone_note": voice_tone,
+            "pause_after_sec": pause_after_sec,
+            "emphasis_words": emphasis_words,
+            "visual_mark": visual_mark,
+            "bone_pain_zone": bone_pain_zone,
+            "pain_highlight_style": pain_highlight_style,
+            "muscle_highlight_color": muscle_highlight_color,
+            "caption_color_role": caption_color_role,
             "music_cue": music_cue,
             **biomech_vals,
             "cut_and_edit_plan": cut_edit_plan,
@@ -764,6 +915,7 @@ def validate_packet_payload(
         "valid": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
+        "validation_issues": validation_issues,
         "concept": concept,
         "full_script": full_script,
         "scenes": normalized_scenes,
@@ -906,13 +1058,21 @@ Direct every scene below with crisp, authoritative cinematic, biomechanical, emo
    - `emotion_state` + `emotion_intensity` (`subtle` | `moderate` | `intense`). On active/floor exercise scenes, emotion shows on the **FACE ONLY** (never lifts head or breaks posture).
    - `secondary_subject`: `none` | `ghosted_pose_comparison` | `minimal_anatomy_diagram` | `clean_sketch_figure` | `progression_inset` (minimal fine-graphite line art ONLY, zero ugly/distorted extra faces).
 6. **Audio, Voice Tone & Google Flow Music Direction:**
-   - Per scene: `voice_tone` (`HOOK_PUNCH` | `EMPATHETIC_MISTAKE` | `SLOW_TEACH` | `BREAKTHROUGH_LIFT` | `WARM_CLOSE`) and `music_cue` (`SUDDEN_HIT` | `SUBTLE_BED` | `MUTE_DROP` | `ELEVATE_SWELL`), plus `pacing_mode` & `music_envelope`.
+   - Per scene `voice_tone` (EXACT 6 enums — pick based on scene role, plus optional `pause_after_sec` `0.18–0.50` and `emphasis_words` with 1–2 key spoken words):
+     * `HOOK_PUNCH` (+1.5 dB, crisp opening hook)
+     * `EMPATHETIC_MISTAKE` (-1.5 dB, calm warning / bone-pain callout)
+     * `MIDDLE_EXPLAIN` (0.0 dB, steady conversational middle section)
+     * `SLOW_TEACH` (-2.5 dB, reduced unhurried form cues)
+     * `BREAKTHROUGH_LIFT` (+1.0 dB, clear confident lift before close)
+     * `WARM_CLOSE` (-1.5 dB, relaxed ending tail)
+   - Per scene `music_cue` (`SUDDEN_HIT` | `SUBTLE_BED` | `MUTE_DROP` | `ELEVATE_SWELL`), plus `pacing_mode` & `music_envelope`.
+   - Per scene visual cues (optional mute-proof highlights): `visual_mark` (`none` | `x_wrong` | `check_correct` | `x_vs_check`), `bone_pain_zone` (short joint/bone name or `null`, e.g. `"lower cervical spine"` — separate from working muscles), `pain_highlight_style` (`none` | `red_joint_ring` | `red_pinch_lines`), `muscle_highlight_color` (`amber_tension` | `none`), `caption_color_role` (`neutral` | `mistake_pain` | `correct_fix` | `muscle_focus`).
    - Top-level `music_direction`: `strategy` (`"reuse_library"` default — prefer saved reusable tracks for consistent brand sound & tight FFmpeg beat sync | `"generate_custom"` only for a one-off mood), `recommended_library_preset` (`"calkith_hook_fix_bed"` | `"calkith_mobility_flow"` | `"calkith_motivation_drive"` | `"calkith_hook_impact_stinger"` | `"calkith_breakthrough_swell"`), `custom_flow_music_prompt` (ready-to-paste zero-vocal Google Flow Music prompt), and `elevation_timestamp_notes`.
 7. **Plain-English Clean Output Rule:** Inside `visual_prompt`, `scene_environment`, and `custom_flow_music_prompt`, use ZERO `#HEX` color codes, ZERO pencil grade tokens (2H, 6B, HB, 4B), and ZERO border/card-frame words.
 - **Allowed `character_layout_ref`:** {', '.join(VALID_LAYOUT_SLOTS)}
 - **Allowed `camera_angle`:** {', '.join(angles_list)}
-- **Allowed `active_muscles_11_group`:** {', '.join(muscles_list)}
-{(f'- **Allowed `emotion_state`:** {", ".join(emotion_keys)}' + chr(10)) if emotion_keys else ''}{(props_block + chr(10)) if props_block else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{validated_research_block}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
+- **Allowed `active_muscles_11_group` (EXACT 11 snake_case keys — NEVER invent labels like `"back"` or `"legs"`):** {', '.join(f'`{m}`' for m in sorted(muscles_list))}
+{(f'- **Allowed `emotion_state` (EXACT keys):** {", ".join(f"`{e}`" for e in emotion_keys)}' + chr(10)) if emotion_keys else ''}{(props_block + chr(10)) if props_block else ''}{(exclusion_block + chr(10)) if exclusion_block else ''}{validated_research_block}{('**Domain Cues:**\n' + domain_hint) if domain_hint else ''}
 
 ### 3. Thumbnail & Shorts SEO Rules
 - `thumbnail_prompt`: ChatGPT image prompt (0 Flow credits) in the channel's locked monochrome white-chalk-on-black scratchboard style, 15% clear top margin for 2–3 bold headline words top-left, small tempo badge top-right, luminous white chalk ONLY on active working muscles, zero color accents, clear bottom-right duration corner.
@@ -955,6 +1115,13 @@ Return STRICT JSON ONLY (no prose outside JSON):
       "hook_placement": "Frame 1 Hook (0.0s-2.5s)",
       "content_focus": "Immediate elbow flare vs tuck contrast",
       "voice_tone": "HOOK_PUNCH",
+      "pause_after_sec": 0.40,
+      "emphasis_words": ["elbow", "flare"],
+      "visual_mark": "x_wrong",
+      "bone_pain_zone": "anterior shoulder joint",
+      "pain_highlight_style": "red_joint_ring",
+      "muscle_highlight_color": "amber_tension",
+      "caption_color_role": "mistake_pain",
       "music_cue": "SUDDEN_HIT",
       "cut_and_edit_plan": "Instant frame-1 freeze contrast -> hard cut + subtle zoom punch on elbow cue",
       "scene_to_scene_transition": "Hard cut directly on cue beat",
@@ -1002,12 +1169,160 @@ Return STRICT JSON ONLY (no prose outside JSON):
 
 def build_schema_repair_prompt(raw_output: str, errors: list[str]) -> str:
     err_lines = "\n".join(f"- {e}" for e in errors)
+    muscles_hint = ", ".join(sorted(CALKITH_MUSCLE_GROUPS))
     return (
         "Your previous Production Packet JSON failed schema validation for these exact reasons:\n"
         f"{err_lines}\n\n"
+        f"Exact allowed 11 `active_muscles_11_group` keys (use ONLY these): {muscles_hint}\n"
         "Fix ALL errors above and return ONLY the corrected strict JSON object keeping every required field intact.\n"
         f"Previous output:\n{raw_output[:6000]}"
     )
+
+
+def build_allowed_patch_map(validation_issues: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build strict allowlist of patchable `(scene_number, field_name)` and top-level packet fields.
+
+    Scene numbers are normalized as stringified integers (e.g. '1') so JSON keys match cleanly.
+    """
+    scene_fields: dict[str, set[str]] = {}
+    packet_fields: set[str] = set()
+    for iss in validation_issues or []:
+        if not isinstance(iss, dict):
+            continue
+        fname = str(iss.get("field_name") or "").strip()
+        if not fname:
+            continue
+        if iss.get("scope") == "scene" and iss.get("scene_number") is not None:
+            try:
+                sk = str(int(iss["scene_number"]))
+            except (TypeError, ValueError):
+                continue
+            scene_fields.setdefault(sk, set()).add(fname)
+        elif iss.get("scope") == "packet":
+            packet_fields.add(fname)
+    return {"scenes": scene_fields, "packet": packet_fields}
+
+
+def build_targeted_semantic_patch_prompt(
+    packet: dict[str, Any],
+    validation_issues: list[dict[str, Any]],
+) -> str:
+    """Build a tiny, anti-hallucination same-tab patch prompt for hard semantic errors ONLY."""
+    scenes_by_num: dict[str, dict[str, Any]] = {}
+    for sc in (packet.get("scenes") or []):
+        if isinstance(sc, dict) and sc.get("scene_number") is not None:
+            try:
+                scenes_by_num[str(int(sc["scene_number"]))] = sc
+            except (TypeError, ValueError):
+                continue
+
+    lines = [
+        "Only these specific validation errors need fixing in your previous Production Packet JSON:",
+    ]
+    for iss in validation_issues:
+        scope = iss.get("scope")
+        fname = iss.get("field_name")
+        inv = iss.get("invalid_value")
+        allowed = iss.get("allowed_values") or []
+        if scope == "scene" and iss.get("scene_number") is not None:
+            sk = str(int(iss["scene_number"]))
+            sc = scenes_by_num.get(sk, {})
+            ctx = str(sc.get("exercise_name") or sc.get("content_focus") or sc.get("start_position") or "").strip()[:120]
+            allowed_str = f" Allowed values: {allowed}." if allowed else ""
+            lines.append(
+                f"- Scene {sk} (`{fname}`), current value: {json.dumps(inv)}, pose/exercise: \"{ctx}\".{allowed_str}"
+            )
+        else:
+            allowed_str = f" Allowed values: {allowed}." if allowed else ""
+            lines.append(f"- Top-level `{fname}`, current value: {json.dumps(inv)}.{allowed_str}")
+
+    lines.append("")
+    lines.append(
+        'Fix ONLY the listed fields. Return ONLY a minimal JSON object inside a fenced ```json code block '
+        'using straight ASCII double quotes (`"`): '
+        '`{ "scene_patches": { "<scene_num>": { "<field>": <corrected_value> } }, "packet_patches": {} }` '
+        "with zero prose. Do NOT rewrite narration, visual prompts, camera angles, durations, or any unflagged field."
+    )
+    return "\n".join(lines)
+
+
+def apply_targeted_semantic_patch(
+    packet: dict[str, Any],
+    patch: dict[str, Any],
+    allowed_patch_map: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Strictly merge ONLY allowlisted field patches into a deep copy of `packet`.
+
+    - Normalizes scene_number keys via str(int(k)) so JSON `"1"` matches Python `1`.
+    - Enforces list[str] type for `active_muscles_11_group` and `props_in_scene`.
+    - Silently drops any key outside `allowed_patch_map` (zero hallucination guarantee).
+    """
+    import copy
+
+    updated = copy.deepcopy(packet)
+    applied: list[str] = []
+    allowed_scenes: dict[str, set[str]] = dict(allowed_patch_map.get("scenes") or {})
+    allowed_packet: set[str] = set(allowed_patch_map.get("packet") or set())
+
+    raw_scene_patches = patch.get("scene_patches") if isinstance(patch, dict) else None
+    if isinstance(raw_scene_patches, dict):
+        # Normalize incoming JSON keys ("1", 1, "scene_1" -> "1")
+        norm_incoming: dict[str, dict[str, Any]] = {}
+        for rk, rv in raw_scene_patches.items():
+            if not isinstance(rv, dict):
+                continue
+            rk_str = str(rk).strip().lower().removeprefix("scene_").removeprefix("s").strip()
+            try:
+                nk = str(int(rk_str))
+            except (TypeError, ValueError):
+                continue
+            norm_incoming[nk] = rv
+
+        for sc in (updated.get("scenes") or []):
+            if not isinstance(sc, dict) or sc.get("scene_number") is None:
+                continue
+            try:
+                sk = str(int(sc["scene_number"]))
+            except (TypeError, ValueError):
+                continue
+            if sk not in norm_incoming or sk not in allowed_scenes:
+                continue
+            field_allow = allowed_scenes[sk]
+            for fk, fv in norm_incoming[sk].items():
+                if fk not in field_allow:
+                    continue
+                if fk == "active_muscles_11_group":
+                    if not isinstance(fv, list):
+                        continue
+                    cleaned_m = [str(m).strip() for m in fv if isinstance(m, str) and str(m).strip()]
+                    if not cleaned_m:
+                        continue
+                    sc[fk] = cleaned_m
+                    applied.append(f"Scene {sk}.{fk} → {cleaned_m}")
+                elif fk == "props_in_scene":
+                    if not isinstance(fv, list):
+                        continue
+                    cleaned_p = [str(p).strip().lower() for p in fv if isinstance(p, str) and str(p).strip()]
+                    sc[fk] = cleaned_p
+                    applied.append(f"Scene {sk}.{fk} → {cleaned_p}")
+                else:
+                    if isinstance(fv, (str, int, float, bool)) and str(fv).strip():
+                        sc[fk] = fv.strip() if isinstance(fv, str) else fv
+                        applied.append(f"Scene {sk}.{fk} → {sc[fk]}")
+
+    raw_pkt_patches = patch.get("packet_patches") if isinstance(patch, dict) else None
+    if isinstance(raw_pkt_patches, dict):
+        for fk, fv in raw_pkt_patches.items():
+            if fk not in allowed_packet:
+                continue
+            if fk.startswith("concept.") and isinstance(fv, str) and fv.strip():
+                sub = fk.split(".", 1)[1]
+                concept_d = dict(updated.get("concept") or {})
+                concept_d[sub] = fv.strip()
+                updated["concept"] = concept_d
+                applied.append(f"{fk} updated")
+
+    return updated, applied
 
 
 def build_tighten_timing_prompt(scenes: list[dict[str, Any]], timing_validation: dict[str, Any]) -> str:

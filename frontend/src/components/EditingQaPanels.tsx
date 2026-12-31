@@ -490,12 +490,27 @@ export function EditingWorkbenchPanel({
                   className="btn sm"
                   onClick={async () => {
                     try {
-                      await navigator.clipboard.writeText(musicDir.custom_flow_music_prompt || "");
-                      onNotice("ok", "Copied Flow Music prompt!");
+                      const raw = String(musicDir.custom_flow_music_prompt || "");
+                      const bpmMatch = raw.match(/(\d{2,3})\s*BPM/i);
+                      const jsonPayload = JSON.stringify(
+                        {
+                          genre_mood: "minimalist calm coaching lo-fi",
+                          tempo_bpm: bpmMatch ? Number(bpmMatch[1]) : 104,
+                          key_feel: "warm focused minor-to-bright lift",
+                          duration_sec: 40,
+                          instruments: "muted kick, light snap percussion, warm sub-bass, soft synth pulse",
+                          dynamic_arc: musicDir.elevation_timestamp_notes || raw || "hook hit -> subtle bed -> mute drop -> payoff swell",
+                          vocals: "instrumental only, no vocals",
+                        },
+                        null,
+                        2
+                      );
+                      await navigator.clipboard.writeText(jsonPayload);
+                      onNotice("ok", "Copied Flow Music 7-key JSON prompt!");
                     } catch { /* ignore */ }
                   }}
                 >
-                  Copy Flow Music Prompt
+                  Copy Flow Music JSON
                 </button>
                 <button
                   className="btn sm"

@@ -181,7 +181,7 @@ CALKITH_EDITING_PROFILE: dict[str, Any] = {
     "color_grade_preset": "natural",
     "cut_transition_style": "hard_cut",
     "cut_transition_sec": 0.0,
-    "hud_header_enabled": True,
+    "hud_header_enabled": False,
     "hud_style": {
         "bg_hex": "#FFFFFF",
         "border_hex": "#8E908B",
@@ -241,9 +241,17 @@ DEFAULT_AUDIO_PROFILE: dict[str, Any] = {
     "accent_cadence_note": "Calm, grounded, authoritative coach accent",
     "pronunciations": {"Calkith": "Cal-kith"},
     "pacing_modes": {
-        "ELEVATE": {"speed": 1.04, "gap_ms": 120, "wps": 2.55},
-        "NORMAL": {"speed": 0.98, "gap_ms": 160, "wps": 2.4},
-        "SLOW_TEACH": {"speed": 0.93, "gap_ms": 250, "wps": 2.15},
+        "ELEVATE": {"speed": 1.00, "gap_ms": 220, "wps": 2.45},
+        "NORMAL": {"speed": 0.98, "gap_ms": 220, "wps": 2.35},
+        "SLOW_TEACH": {"speed": 0.95, "gap_ms": 350, "wps": 2.15},
+    },
+    "voice_tone_presets": {
+        "HOOK_PUNCH": {"gain_db": 1.5, "rate": 1.00, "pause_after_sec": 0.40},
+        "EMPATHETIC_MISTAKE": {"gain_db": -1.5, "rate": 0.97, "pause_after_sec": 0.25},
+        "MIDDLE_EXPLAIN": {"gain_db": 0.0, "rate": 0.98, "pause_after_sec": 0.22},
+        "SLOW_TEACH": {"gain_db": -2.5, "rate": 0.95, "pause_after_sec": 0.35},
+        "BREAKTHROUGH_LIFT": {"gain_db": 1.0, "rate": 1.00, "pause_after_sec": 0.30},
+        "WARM_CLOSE": {"gain_db": -1.5, "rate": 0.97, "pause_after_sec": 0.45},
     },
     "music_envelopes": {
         "SWELL": {"db": -10.5, "duck_under_voice": False, "mute_drop_sec": 0.0},
@@ -253,6 +261,16 @@ DEFAULT_AUDIO_PROFILE: dict[str, Any] = {
     },
     "fade_in_sec": 0.25,
     "fade_out_sec": 1.5,
+}
+
+# Centralized high-contrast cue palette tuned for warm off-white paper (#F4F3EE)
+# Used by `.ass` captions and top-left corner `X`/`✓` PNG overlays.
+# Google Flow prompts use plain descriptive names (never raw #HEX tokens).
+HIGHLIGHT_PALETTE: dict[str, dict[str, str]] = {
+    "mistake_pain": {"hex": "#C92A2A", "flow_name": "deep crimson red"},
+    "correct_fix": {"hex": "#1B7F4B", "flow_name": "deep emerald green"},
+    "muscle_focus": {"hex": "#C85A0E", "flow_name": "burnt amber orange"},
+    "neutral": {"hex": "#191B18", "flow_name": "deep charcoal"},
 }
 
 
@@ -788,6 +806,12 @@ def sanitize_ai_visual_prompt(text: str, *, append_negatives: bool = True) -> st
         out = re.sub(phrase, "", out, flags=re.IGNORECASE)
     out = re.sub(r"\btext\s+no\s+text\b", "no text", out, flags=re.IGNORECASE)
     out = re.sub(r"\bno\s+text\s*,?\s*no\s+text\b", "no text", out, flags=re.IGNORECASE)
+    # Collapse duplicated paper phrases produced when hex codes are expanded inline next to prose descriptions
+    out = re.sub(r"\bwarm\s+off-white\s+warm\s+off-white\b", "warm off-white", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bsketchbook\s+paper\s+sketchbook\s+paper\b", "sketchbook paper", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bwarm\s+off-white\s+sketchbook\s+paper\s+sketchbook\s+paper\b", "warm off-white sketchbook paper", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bwarm\s+off-white\s+warm\s+off-white\s+sketchbook\s+paper\b", "warm off-white sketchbook paper", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(warm off-white)\s+(?:warm off-white\s+)+(sketchbook paper)\b", r"\1 \2", out, flags=re.IGNORECASE)
     out = re.sub(r"\(\s*\)", "", out)
     out = re.sub(r"\s*,\s*,+", ", ", out)
     out = re.sub(r"\.\s*\.+", ".", out)
@@ -799,6 +823,41 @@ def sanitize_ai_visual_prompt(text: str, *, append_negatives: bool = True) -> st
         sep = " " if out.endswith((".", "!", "?")) else ". "
         out = f"{out}{sep}Clean blank margins, no text, no labels, no hex codes, no border box, no margin labels."
     return out
+
+
+def format_flow_music_json_prompt(
+    preset_or_direction: dict[str, Any],
+    duration_sec: int | None = None,
+) -> str:
+    """Format a Google Flow Music preset or packet `music_direction` as clean 7-key JSON."""
+    src = dict(preset_or_direction or {})
+    raw_prompt = str(src.get("prompt") or src.get("custom_flow_music_prompt") or "").strip()
+    dur = int(duration_sec or src.get("duration_sec") or 40)
+    bpm_raw = src.get("bpm") or src.get("tempo_bpm")
+    if bpm_raw is None:
+        m_bpm = re.search(r"(\d{2,3})\s*BPM", raw_prompt, re.IGNORECASE)
+        bpm_val = int(m_bpm.group(1)) if m_bpm else 104
+    else:
+        try:
+            bpm_val = int(bpm_raw)
+        except (TypeError, ValueError):
+            bpm_val = 104
+
+    payload = {
+        "genre_mood": str(src.get("genre_mood") or src.get("mood") or "minimalist calm coaching lo-fi").strip(),
+        "tempo_bpm": bpm_val,
+        "key_feel": str(src.get("key_feel") or "warm focused minor-to-bright lift").strip(),
+        "duration_sec": max(3, min(180, dur)),
+        "instruments": str(src.get("instruments") or "muted kick, light snap percussion, warm sub-bass, soft synth pulse").strip(),
+        "dynamic_arc": str(
+            src.get("dynamic_arc")
+            or src.get("elevation_timestamp_notes")
+            or raw_prompt
+            or "sharp opening hook hit, subtle coaching bed with wide midrange headroom, brief drop before fix, confident payoff swell"
+        ).strip(),
+        "vocals": "instrumental only, no vocals",
+    }
+    return json.dumps(payload, indent=2)
 
 
 DEFAULT_CALKITH_MUSIC_PRESETS: list[dict[str, Any]] = [

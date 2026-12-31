@@ -60,6 +60,28 @@ def _safe_title(page: Any) -> str:
         return ""
 
 
+def resolve_safe_download_target(download_dir: Path, suggested_name: str) -> Path:
+    """Return a guaranteed absolute, collision-safe path preserving the real filename & extension."""
+    import re as _re
+
+    base_dir = Path(download_dir).expanduser().resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    raw_name = Path(suggested_name or "download").name
+    safe_name = _re.sub(r"[^a-zA-Z0-9._ -]+", "_", raw_name).strip(" ._") or "download"
+    candidate = base_dir / safe_name
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    counter = 1
+    while counter < 1000:
+        alt = base_dir / f"{stem}_{counter}{suffix}"
+        if not alt.exists():
+            return alt
+        counter += 1
+    return base_dir / f"{stem}_{int(time.time())}{suffix}"
+
+
 class BrowserRuntime:
     """Manages isolated persistent Chromium profiles sequentially (1 active at a time)."""
 
@@ -250,39 +272,62 @@ class BrowserRuntime:
         self._context.set_default_timeout(settings.browser_default_timeout_ms)
         self._hooked_page_ids.clear()
         self._native_downloads_enabled = False
-        if not headless:
-            # Override Playwright's forced UUID download naming (allowAndName -> allow)
-            # so Chromium saves real human filenames & extensions (e.g. Focus Forward.wav, clip.mp4)
-            # straight into ~/Downloads (or configured watch folder) and opens them normally on click.
+        self._configured_download_dir: Path = (Path.home() / "Downloads").resolve()
+        dl_cfg_note = "default ~/Downloads"
+        try:
+            _db = app_db.SessionLocal()
             try:
-                dl_folder = Path.home() / "Downloads"
-                try:
-                    _db = app_db.SessionLocal()
-                    try:
-                        from app.inbox_service import get_downloads_watch_config
-                        wcfg = get_downloads_watch_config(_db)
-                        cand_dir = Path(str(wcfg.get("folder_path") or "")).expanduser()
-                        if str(cand_dir) and cand_dir.exists() and cand_dir.is_dir():
-                            dl_folder = cand_dir
-                    finally:
-                        _db.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                dl_folder.mkdir(parents=True, exist_ok=True)
-                target_page = self._context.pages[0] if self._context.pages else self._context.new_page()
-                cdp = self._context.new_cdp_session(target_page)
+                from app.inbox_service import get_downloads_watch_config
+
+                wcfg = get_downloads_watch_config(_db)
+                raw_dl = str(wcfg.get("folder_path") or "").strip()
+                if raw_dl:
+                    cand_dir = Path(raw_dl).expanduser().resolve()
+                    cand_dir.mkdir(parents=True, exist_ok=True)
+                    self._configured_download_dir = cand_dir
+                    dl_cfg_note = f"configured {cand_dir}"
+            finally:
+                _db.close()
+        except Exception as dl_cfg_exc:  # noqa: BLE001
+            self._configured_download_dir.mkdir(parents=True, exist_ok=True)
+            dl_cfg_note = f"default {self._configured_download_dir} (config read error: {dl_cfg_exc})"
+            logger.warning("Download folder config read error: %s", dl_cfg_exc)
+            self._log_db("WARNING", "download_setup", f"Could not read downloads_watch config; using {self._configured_download_dir}: {dl_cfg_exc}")
+
+        if not headless:
+            # Prefer browser-level CDP session (guarding context.browser against None on persistent contexts)
+            # so Chromium saves real filenames & extensions into ~/Downloads instead of extensionless UUIDs.
+            try:
+                browser_obj = getattr(self._context, "browser", None)
+                if browser_obj is not None and hasattr(browser_obj, "new_browser_cdp_session"):
+                    cdp = browser_obj.new_browser_cdp_session()
+                    cdp_scope = "browser"
+                else:
+                    target_page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                    cdp = self._context.new_cdp_session(target_page)
+                    cdp_scope = "page"
                 cdp.send(
                     "Browser.setDownloadBehavior",
                     {
                         "behavior": "allow",
-                        "downloadPath": str(dl_folder.resolve()),
+                        "downloadPath": str(self._configured_download_dir),
                         "eventsEnabled": False,
                     },
                 )
                 self._native_downloads_enabled = True
-                logger.info("Configured native Chromium downloads → %s (real filenames, no UUIDs)", dl_folder)
+                logger.info("Configured native Chromium downloads (%s CDP) → %s", cdp_scope, self._configured_download_dir)
+                self._log_db(
+                    "INFO",
+                    "download_setup",
+                    f"Native Chromium downloads enabled via {cdp_scope} CDP → {self._configured_download_dir} ({dl_cfg_note}).",
+                )
             except Exception as cdp_exc:  # noqa: BLE001
-                logger.warning("CDP Browser.setDownloadBehavior fallback to Playwright capture: %s", cdp_exc)
+                logger.warning("CDP Browser.setDownloadBehavior fallback to Playwright save_as: %s", cdp_exc)
+                self._log_db(
+                    "WARNING",
+                    "download_setup",
+                    f"CDP Browser.setDownloadBehavior failed ({cdp_exc}); using Playwright save_as → {self._configured_download_dir}.",
+                )
         if not self._native_downloads_enabled:
             try:
                 self._context.on("page", self._hook_page_downloads)
@@ -290,6 +335,7 @@ class BrowserRuntime:
                     self._hook_page_downloads(existing_page)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Download listener hook failed: %s", exc)
+                self._log_db("WARNING", "download_setup", f"Download listener hook failed: {exc}")
         self._active_account_key = account.account_key
         self._active_profile_dir = target_profile
         self._launched_at = _utcnow()
@@ -307,27 +353,18 @@ class BrowserRuntime:
         )
 
     def _hook_page_downloads(self, page: Any) -> None:
-        """Capture Playwright downloads into storage before Chromium deletes temporary files."""
-        import uuid
-
+        """Save Playwright downloads directly to configured ~/Downloads with real filenames (never UUIDs)."""
         pid = id(page)
         if pid in self._hooked_page_ids:
             return
         self._hooked_page_ids.add(pid)
 
         def _on_download(download: Any) -> None:
-            import re as _re
+            import shutil
 
-            suggested = getattr(download, "suggested_filename", None) or f"download_{uuid.uuid4().hex[:8]}"
-            safe_name = _re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(suggested).name).strip("_") or f"download_{uuid.uuid4().hex[:8]}"
-            # Keep original extension on staging file (never extensionless pw_<uuid>!)
-            tmp_dir = settings.data_dir / "_pw_tmp_downloads"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                tmp_dir.chmod(0o700)
-            except OSError:
-                pass
-            tmp_file = tmp_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+            suggested = getattr(download, "suggested_filename", None) or f"download_{int(time.time())}"
+            target_dir = getattr(self, "_configured_download_dir", (Path.home() / "Downloads").resolve())
+            dest_file = resolve_safe_download_target(target_dir, suggested)
             try:
                 err_msg = None
                 try:
@@ -341,42 +378,46 @@ class BrowserRuntime:
 
                 saved = False
                 try:
-                    download.save_as(str(tmp_file))
-                    saved = tmp_file.exists() and tmp_file.stat().st_size > 0
+                    download.save_as(str(dest_file))
+                    saved = dest_file.exists() and dest_file.stat().st_size > 0
                 except Exception as save_exc:  # noqa: BLE001
                     logger.warning("download.save_as fallback needed: %s", save_exc)
+                    self._log_db("WARNING", "download_capture", f"save_as error for '{suggested}': {save_exc}")
 
                 if not saved:
                     try:
                         dl_path = download.path()
                         if dl_path and Path(dl_path).exists():
-                            import shutil
-
-                            shutil.copy2(str(dl_path), str(tmp_file))
-                            saved = tmp_file.exists() and tmp_file.stat().st_size > 0
+                            shutil.copy2(str(dl_path), str(dest_file))
+                            saved = dest_file.exists() and dest_file.stat().st_size > 0
                     except Exception as path_exc:  # noqa: BLE001
                         logger.warning("download.path fallback failed: %s", path_exc)
+                        self._log_db("WARNING", "download_capture", f"download.path fallback failed for '{suggested}': {path_exc}")
 
                 if not saved:
                     logger.warning("Playwright download produced an empty/missing file: %s", suggested)
                     self._log_db("WARNING", "download_capture", f"Browser download '{suggested}' was empty or unreadable.")
-                    tmp_file.unlink(missing_ok=True)
+                    dest_file.unlink(missing_ok=True)
                     return
 
                 from app.inbox_service import handle_playwright_download
 
-                res = handle_playwright_download(tmp_file, suggested_name=suggested)
-                logger.info("Playwright download routed: %s", res)
+                # Note: pass a COPY via handle_playwright_download? No — keep dest_file untouched in ~/Downloads!
+                tmp_copy_dir = settings.data_dir / "_pw_tmp_downloads"
+                tmp_copy_dir.mkdir(parents=True, exist_ok=True)
+                staging_copy = tmp_copy_dir / dest_file.name
+                shutil.copy2(str(dest_file), str(staging_copy))
+                res = handle_playwright_download(staging_copy, suggested_name=dest_file.name)
+                logger.info("Playwright download saved → %s (routed: %s)", dest_file, res)
                 if not res.get("imported") and res.get("reason") not in ("duplicate",):
                     self._log_db(
                         "WARNING",
                         "download_capture",
-                        f"Download '{suggested}' rejected/not imported ({res.get('reason')}). Verify you clicked Flow/ChatGPT's real Download button (not a preview or error page).",
+                        f"Download saved at '{dest_file}' but inbox routing skipped ({res.get('reason')}).",
                     )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Playwright download capture failed: %s", exc)
                 self._log_db("WARNING", "download_capture", f"Download capture error for '{suggested}': {exc}")
-                tmp_file.unlink(missing_ok=True)
 
         try:
             page.on("download", _on_download)

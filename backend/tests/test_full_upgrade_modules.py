@@ -112,12 +112,13 @@ def test_module1_music_presets_track_role_reps_and_voice_tones(env):
     assert "repetitions" not in cleaned.lower()
     assert "Cal-kith" in cleaned
 
-    # Check exact VOICE_TONE_PRESETS
-    assert VOICE_TONE_PRESETS["HOOK_PUNCH"]["speed"] == 1.04
+    # Check exact VOICE_TONE_PRESETS (6 tones with gain_db & gentle pacing)
+    assert VOICE_TONE_PRESETS["HOOK_PUNCH"]["speed"] == 1.00
     assert VOICE_TONE_PRESETS["EMPATHETIC_MISTAKE"]["speed"] == 0.97
-    assert VOICE_TONE_PRESETS["SLOW_TEACH"]["speed"] == 0.91
-    assert VOICE_TONE_PRESETS["BREAKTHROUGH_LIFT"]["speed"] == 1.02
-    assert VOICE_TONE_PRESETS["WARM_CLOSE"]["speed"] == 0.99
+    assert VOICE_TONE_PRESETS["MIDDLE_EXPLAIN"]["speed"] == 0.98
+    assert VOICE_TONE_PRESETS["SLOW_TEACH"]["speed"] == 0.95
+    assert VOICE_TONE_PRESETS["BREAKTHROUGH_LIFT"]["speed"] == 1.00
+    assert VOICE_TONE_PRESETS["WARM_CLOSE"]["speed"] == 0.97
 
     s = SessionLocal()
     try:
@@ -135,9 +136,11 @@ def test_module1_music_presets_track_role_reps_and_voice_tones(env):
         s.add(pkt)
         s.commit()
         timing = run_audio_first_for_project(s, proj.id, synth_fn=_fake_wav_synth)
-        assert timing["scenes"][0]["speed_used"] == 1.04
+        assert timing["scenes"][0]["speed_used"] == 1.00
+        assert timing["scenes"][0]["gain_db"] == 1.5
         assert timing["scenes"][0]["music_cue"] == "SUDDEN_HIT"
-        assert timing["scenes"][1]["speed_used"] == 0.91
+        assert timing["scenes"][1]["speed_used"] == 0.95
+        assert timing["scenes"][1]["gain_db"] == -2.5
         assert timing["scenes"][1]["music_cue"] == "MUTE_DROP"
         assert timing["scenes"][1]["gap_after_ms"] == 350
     finally:

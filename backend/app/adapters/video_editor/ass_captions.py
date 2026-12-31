@@ -68,6 +68,16 @@ def generate_monochrome_ass_captions(
     c_pill_bg = _hex_to_ass_bgr(str(th.get("pill_bg_color") or "#191B18"), "&H00181B19")
     c_pill_txt = _hex_to_ass_bgr(str(th.get("pill_text_color") or "#F4F3EE"), "&H00EEF3F4")
     c_outline = _hex_to_ass_bgr(str(th.get("outline_color") or "#F4F3EE"), "&H00EEF3F4")
+    # Ensure Shorts captions clear bottom YouTube overlay safely
+    if height >= width and margin_v < 380:
+        margin_v = 380
+
+    from app.brain_service import HIGHLIGHT_PALETTE
+
+    role_bgr = {
+        k: _hex_to_ass_bgr(v["hex"], c_pill_bg)
+        for k, v in HIGHLIGHT_PALETTE.items()
+    }
 
     header = (
         "[Script Info]\n"
@@ -100,6 +110,14 @@ def generate_monochrome_ass_captions(
         if not words:
             continue
 
+        cap_role = str(sc.get("caption_color_role") or "neutral").strip().lower()
+        accent_bgr = role_bgr.get(cap_role, c_primary)
+        emph_set = {
+            _re.sub(r"[^a-z0-9]+", "", str(ew).lower())
+            for ew in (sc.get("emphasis_words") or [])
+            if str(ew).strip()
+        }
+
         total_dur = max(250, end_ms - start_ms)
         total_chars = max(1, sum(len(w) for w in words))
 
@@ -130,12 +148,23 @@ def generate_monochrome_ass_captions(
                 styled_tokens: list[str] = []
                 for tok_i, tok in enumerate(ch_words):
                     safe_tok = _escape_ass_text(tok)
+                    tok_norm = _re.sub(r"[^a-z0-9]+", "", tok.lower())
+                    is_emph = bool(tok_norm and tok_norm in emph_set)
                     if tok_i == w_idx:
-                        styled_tokens.append(
-                            rf"{{\1c{c_pill_txt}&\3c{c_pill_bg}&\4c{c_pill_bg}&\bord10\shad0}}"
-                            + safe_tok
-                            + r"{\r}"
-                        )
+                        if cap_role != "neutral":
+                            styled_tokens.append(
+                                rf"{{\1c{c_pill_txt}&\3c{accent_bgr}&\4c{accent_bgr}&\bord10\shad0}}"
+                                + safe_tok
+                                + r"{\r}"
+                            )
+                        else:
+                            styled_tokens.append(
+                                rf"{{\1c{c_pill_txt}&\3c{c_pill_bg}&\4c{c_pill_bg}&\bord10\shad0}}"
+                                + safe_tok
+                                + r"{\r}"
+                            )
+                    elif is_emph and cap_role != "neutral":
+                        styled_tokens.append(rf"{{\1c{accent_bgr}&}}" + safe_tok + r"{\r}")
                     else:
                         styled_tokens.append(safe_tok)
                 line_txt = " ".join(styled_tokens)
@@ -243,6 +272,49 @@ def render_hud_overlay_png(
         px2 = min(px1 + pw, width - pad_x - 165)
         draw.rounded_rectangle([px1, py1, px2, py1 + ph], radius=999, fill=badge_bg_rgba)
         draw.text((px1 + 13, py1 + 6), pill_txt, font=mono_font, fill=badge_txt_rgba)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png, format="PNG")
+    return out_png
+
+
+def render_corner_mark_png(
+    out_png: Path,
+    *,
+    mark: str,
+    size: int = 96,
+) -> Path:
+    """Render a crisp minimalist transparent-background corner `X` (#C92A2A) or `✓` (#1B7F4B) badge."""
+    from app.brain_service import HIGHLIGHT_PALETTE
+
+    key = (mark or "").strip().lower()
+    if key == "x_wrong":
+        color_hex = HIGHLIGHT_PALETTE["mistake_pain"]["hex"]
+    elif key == "check_correct":
+        color_hex = HIGHLIGHT_PALETTE["correct_fix"]["hex"]
+    else:
+        raise ValueError(f"Unsupported corner mark '{mark}' (expected 'x_wrong' or 'check_correct').")
+
+    fg = _hex_to_rgba(color_hex, alpha=255)
+    bg = (244, 243, 238, 225)
+    canvas = max(64, int(size))
+    img = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    pad = max(4, canvas // 16)
+    ring_w = max(4, canvas // 14)
+    draw.ellipse([pad, pad, canvas - pad, canvas - pad], fill=bg, outline=fg, width=ring_w)
+
+    stroke = max(6, canvas // 9)
+    if key == "x_wrong":
+        m = int(round(canvas * 0.30))
+        draw.line([(m, m), (canvas - m, canvas - m)], fill=fg, width=stroke)
+        draw.line([(canvas - m, m), (m, canvas - m)], fill=fg, width=stroke)
+    else:
+        p1 = (int(round(canvas * 0.27)), int(round(canvas * 0.53)))
+        p2 = (int(round(canvas * 0.44)), int(round(canvas * 0.70)))
+        p3 = (int(round(canvas * 0.74)), int(round(canvas * 0.33)))
+        draw.line([p1, p2, p3], fill=fg, width=stroke, joint="curve")
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png, format="PNG")

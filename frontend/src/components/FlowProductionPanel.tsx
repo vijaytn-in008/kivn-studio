@@ -52,7 +52,22 @@ export function FlowProductionPanel({
   const [lineDraft, setLineDraft] = useState<{ duration_sec: number; narration_segment: string }>({ duration_sec: 5, narration_segment: "" });
   const [flowUrlDraft, setFlowUrlDraft] = useState<string>("");
   const [flowAudioMode, setFlowAudioMode] = useState<"silent_flow" | "flow_scene_music">("silent_flow");
+  const [flowPromptFormat, setFlowPromptFormat] = useState<"paragraph" | "json">("paragraph");
   const [extraRefsByScene, setExtraRefsByScene] = useState<Record<number, string[]>>({});
+
+  const updateFlowPromptFormat = async (nextFmt: "paragraph" | "json") => {
+    setBusy("flow-prompt-format");
+    try {
+      await apiSend(`/api/flow/projects/${project.id}/flow-prompt-format`, "PUT", { flow_prompt_format: nextFmt });
+      setFlowPromptFormat(nextFmt);
+      onNotice("ok", nextFmt === "json" ? "Flow Prompt Format: Lean 6-key JSON (pasted by Prepare in Flow)." : "Flow Prompt Format: Compact Paragraph.");
+      await loadQueue();
+    } catch (err) {
+      onNotice("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const updateFlowAudioMode = async (nextMode: "silent_flow" | "flow_scene_music") => {
     setBusy("flow-audio-mode");
@@ -124,6 +139,9 @@ export function FlowProductionPanel({
       setFlowUrlDraft(data?.flow_project_url || "");
       if (data?.flow_audio_mode === "flow_scene_music" || data?.flow_audio_mode === "silent_flow") {
         setFlowAudioMode(data.flow_audio_mode);
+      }
+      if (data?.flow_prompt_format === "json" || data?.flow_prompt_format === "paragraph") {
+        setFlowPromptFormat(data.flow_prompt_format);
       }
       const list = data?.scenes || [];
       if (data?.active_target?.project_id === project.id && data?.active_target?.scene_id) {
@@ -227,6 +245,7 @@ export function FlowProductionPanel({
         flow_project_url: flowUrlDraft.trim() || undefined,
         extra_reference_asset_ids: extraIds,
         flow_audio_mode: flowAudioMode,
+        flow_prompt_format: flowPromptFormat,
       });
       const hasAttachErr = Boolean(res?.data?.attach_errors?.length);
       onNotice(
@@ -432,6 +451,17 @@ export function FlowProductionPanel({
           >
             <option value="silent_flow">Flow Audio: Silent (default)</option>
             <option value="flow_scene_music">Flow Audio: Scene Music (no vocals)</option>
+          </select>
+          <select
+            className="input"
+            style={{ width: 170, height: 30, fontSize: 11.5 }}
+            title="Choose whether Prepare in Flow pastes a compact paragraph or lean 6-key JSON"
+            value={flowPromptFormat}
+            disabled={busy !== null}
+            onChange={(e) => void updateFlowPromptFormat(e.target.value as "paragraph" | "json")}
+          >
+            <option value="paragraph">Prompt: Paragraph</option>
+            <option value="json">Prompt: JSON (6 keys)</option>
           </select>
           {flowUrlDraft.trim() && (
             <a className="btn sm" href={flowUrlDraft.trim()} target="_blank" rel="noreferrer">
@@ -798,13 +828,26 @@ export function FlowProductionPanel({
                   onClick={async () => {
                     try {
                       await navigator.clipboard.writeText(sc.full_prompt || sc.flow_prompt || sc.subject || "");
-                      onNotice("ok", `Copied FULL Scene ${sc.scene_number} prompt (with seconds + voice + spoken line).`);
+                      onNotice("ok", `Copied Scene ${sc.scene_number} paragraph prompt.`);
                     } catch {
                       onNotice("warn", "Copy manually from box below.");
                     }
                   }}
                 >
                   <Copy size={12} /> Copy Full Prompt
+                </button>
+                <button
+                  className="btn sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(sc.flow_prompt_json || "{}");
+                      onNotice("ok", `Copied Scene ${sc.scene_number} lean 6-key JSON prompt.`);
+                    } catch {
+                      onNotice("warn", "Clipboard unavailable.");
+                    }
+                  }}
+                >
+                  <Copy size={12} /> Copy JSON
                 </button>
                 <button
                   className="btn primary sm"

@@ -78,6 +78,7 @@ def _estimate_speech_stats(scene: Scene) -> dict[str, object]:
 
 
 FLOW_AUDIO_MODES = ("silent_flow", "flow_scene_music")
+FLOW_PROMPT_FORMATS = ("paragraph", "json")
 
 _SCENE_MUSIC_CUE_PROMPTS = {
     "SUDDEN_HIT": "sharp percussive opening beat hit to grab attention, zero vocals.",
@@ -85,6 +86,30 @@ _SCENE_MUSIC_CUE_PROMPTS = {
     "MUTE_DROP": "brief quiet pause then soft minimal beat, zero vocals.",
     "ELEVATE_SWELL": "confident uplifting instrumental beat swell, zero vocals.",
 }
+
+
+def get_flow_prompt_format(db: Session, project_id: int) -> str:
+    row = db.query(AppSetting).filter_by(key=f"flow_prompt_format:{project_id}").first()
+    if row and isinstance(row.value, dict):
+        fmt = str(row.value.get("format") or "paragraph").strip().lower()
+        if fmt in FLOW_PROMPT_FORMATS:
+            return fmt
+    return "paragraph"
+
+
+def set_flow_prompt_format(db: Session, project_id: int, fmt: str) -> str:
+    cleaned = (fmt or "paragraph").strip().lower()
+    if cleaned not in FLOW_PROMPT_FORMATS:
+        raise HTTPException(status_code=400, detail=f"flow_prompt_format must be one of {FLOW_PROMPT_FORMATS}")
+    key = f"flow_prompt_format:{project_id}"
+    row = db.query(AppSetting).filter_by(key=key).first()
+    if not row:
+        row = AppSetting(key=key, value={"format": cleaned}, description=f"Google Flow prompt format for project #{project_id}")
+        db.add(row)
+    else:
+        row.value = {"format": cleaned}
+    db.flush()
+    return cleaned
 
 
 def get_flow_audio_mode(db: Session, project_id: int) -> str:
@@ -109,6 +134,41 @@ def set_flow_audio_mode(db: Session, project_id: int, mode: str) -> str:
         row.value = {"mode": cleaned}
     db.flush()
     return cleaned
+
+
+def _build_visual_cue_instructions(packet_scene: dict[str, Any] | None) -> list[str]:
+    """Build concise plain-English visual cue instructions for Google Flow (NO raw #HEX tokens)."""
+    ps = packet_scene or {}
+    cues: list[str] = []
+    mark = str(ps.get("visual_mark") or "none").strip().lower()
+    if mark == "x_wrong":
+        cues.append(
+            "Bold hand-drawn deep crimson red X mark beside the incorrect posture and a thin dashed deep crimson red error arrow showing the wrong path"
+        )
+    elif mark == "check_correct":
+        cues.append(
+            "Bold hand-drawn deep emerald green checkmark beside the corrected posture and a clean straight deep emerald green alignment line"
+        )
+    elif mark == "x_vs_check":
+        cues.append(
+            "Side-by-side comparison facing the same direction with a deep crimson red X on the mistake pose and a deep emerald green checkmark on the correct pose"
+        )
+
+    bone_zone = str(ps.get("bone_pain_zone") or "").strip()
+    pain_style = str(ps.get("pain_highlight_style") or ("red_joint_ring" if bone_zone else "none")).strip().lower()
+    if bone_zone and pain_style != "none":
+        if pain_style == "red_pinch_lines":
+            cues.append(f"Short radiating deep crimson red pinch lines right on the {bone_zone} joint to highlight pain separately from muscle work")
+        else:
+            cues.append(f"Crisp deep crimson red target ring right on the {bone_zone} joint to highlight pain separately from muscle work")
+
+    muscle_hl = str(ps.get("muscle_highlight_color") or "amber_tension").strip().lower()
+    muscles = [str(m).replace("_", " ").strip() for m in (ps.get("active_muscles_11_group") or []) if str(m).strip()]
+    if muscle_hl == "amber_tension" and muscles:
+        cues.append(
+            f"Subtle burnt amber orange cross-hatched shading strictly over the active {', '.join(muscles[:3])} muscle area"
+        )
+    return cues
 
 
 def _build_full_flow_prompt(
@@ -179,10 +239,12 @@ def _build_full_flow_prompt(
         )
     )
 
-    # d) Short face-only emotion clause + optional concise secondary_subject line
+    # d) Short face-only emotion clause + optional visual cue highlights + concise secondary_subject line
     em_clean = (emotion_cues or "").strip().rstrip(".")
     if em_clean and em_clean.lower()[:16] not in low_base:
         parts.append(em_clean + ".")
+    for vc in _build_visual_cue_instructions(ps):
+        parts.append(vc.rstrip(".") + ".")
     sec_subj = ps.get("secondary_subject")
     if isinstance(sec_subj, dict) and str(sec_subj.get("type") or "none").lower() != "none":
         s_type = str(sec_subj.get("type") or "").replace("_", " ").strip()
@@ -217,15 +279,115 @@ def _build_full_flow_prompt(
     return sanitize_ai_visual_prompt(" ".join(parts), append_negatives=False)
 
 
+def build_flow_scene_json_prompt(
+    scene: Scene,
+    *,
+    video_format: str = "short",
+    timing_data: dict[str, Any] | None = None,
+    emotion_cues: str = "",
+    props_instructions: str = "",
+    packet_scene: dict[str, Any] | None = None,
+    use_external_tts: bool = True,
+    flow_audio_mode: str = "silent_flow",
+) -> str:
+    """Lean 6-key JSON prompt for Google Flow (`subject`, `action`, `camera`, `setting`, `style`, `audio`)."""
+    import re as _re
+
+    from app.brain_service import build_orbital_camera_instruction, sanitize_ai_visual_prompt
+
+    ps = packet_scene or {}
+    base_visual = (scene.flow_prompt or scene.subject or "").strip()
+    base_visual = _re.sub(
+        r"(?im)^.*(?:spoken dialogue|voice\s*&\s*vocals|voiceover|forbidden movements?|avoid:).*$",
+        "",
+        base_visual,
+    ).strip()
+
+    aspect = "16:9 widescreen" if video_format == "long" else "9:16 vertical"
+    target_sec = float(scene.duration_sec or 5.0)
+    if timing_data:
+        t_sc = next((x for x in (timing_data.get("scenes") or []) if int(x.get("scene_number") or 0) == scene.scene_number), None)
+        if t_sc and t_sc.get("duration_ms"):
+            target_sec = round(float(t_sc["duration_ms"]) / 1000.0, 2)
+    clip_sec = int(round(max(2.0, min(10.0, target_sec))))
+
+    subject_bits = [str(ps.get("exercise_name") or scene.subject or "@Calkith_Sketch lean athletic male figure").strip()]
+    if (emotion_cues or "").strip():
+        subject_bits.append(emotion_cues.strip().rstrip("."))
+    sec_subj = ps.get("secondary_subject")
+    if isinstance(sec_subj, dict) and str(sec_subj.get("type") or "none").lower() != "none":
+        s_type = str(sec_subj.get("type") or "").replace("_", " ").strip()
+        s_desc = str(sec_subj.get("description") or "minimal comparison line drawing").strip().rstrip(".")
+        subject_bits.append(f"Minimal {s_type}: {s_desc}")
+    subject = sanitize_ai_visual_prompt(". ".join(b.rstrip(".") for b in subject_bits if b) + ".", append_negatives=False)
+
+    action_raw = str(
+        ps.get("start_motion_end") or ps.get("subject_action") or base_visual or "Slow controlled bodyweight form demonstration."
+    ).strip()
+    glued = str(ps.get("glued_contact_points") or "").strip()
+    if glued and glued.lower()[:16] not in action_raw.lower():
+        action_raw = f"{action_raw.rstrip('.')}. {glued.rstrip('.')}."
+    visual_cues = _build_visual_cue_instructions(ps)
+    if visual_cues:
+        action_raw = f"{action_raw.rstrip('.')}. {'. '.join(visual_cues)}."
+    action = sanitize_ai_visual_prompt(action_raw, append_negatives=False)
+
+    cam_start = str(ps.get("camera_start_angle") or ps.get("camera_angle") or scene.camera_angle or "side_profile_right")
+    cam_move = str(ps.get("camera_movement") or "locked_static")
+    cam_end = str(ps.get("camera_end_angle") or cam_start)
+    camera = sanitize_ai_visual_prompt(
+        build_orbital_camera_instruction(
+            start_angle=cam_start,
+            movement=cam_move,
+            end_angle=cam_end,
+            speed=str(ps.get("camera_speed") or "very_slow_steady"),
+        ),
+        append_negatives=False,
+    )
+
+    setting_bits = [str(ps.get("scene_environment") or ps.get("environment") or "Seamless warm off-white sketchbook paper floor line").strip()]
+    if (props_instructions or "").strip():
+        setting_bits.append(props_instructions.strip().rstrip("."))
+    setting = sanitize_ai_visual_prompt(". ".join(b.rstrip(".") for b in setting_bits if b) + ".", append_negatives=False)
+
+    style = sanitize_ai_visual_prompt(
+        f"{aspect.capitalize()}, {clip_sec}s clip, monochrome charcoal and graphite pencil sketch on seamless warm off-white sketchbook paper, clean blank margins.",
+        append_negatives=False,
+    )
+
+    mode = (flow_audio_mode or "silent_flow").strip().lower()
+    if mode == "flow_scene_music" and use_external_tts:
+        cue_key = str(ps.get("music_cue") or "SUBTLE_BED").upper().strip()
+        cue_desc = _SCENE_MUSIC_CUE_PROMPTS.get(cue_key, _SCENE_MUSIC_CUE_PROMPTS["SUBTLE_BED"])
+        audio = f"Closed mouth, zero speech, no vocals. Instrumental only for {clip_sec}s: {cue_desc}"
+    else:
+        audio = "Silent animation, closed mouth, zero speech, no music."
+
+    payload = {
+        "subject": subject,
+        "action": action,
+        "camera": camera,
+        "setting": setting,
+        "style": style,
+        "audio": audio,
+    }
+    return json.dumps(payload, indent=2)
+
+
 class SubmitSceneIn(BaseModel):
     account_key: str | None = None
     flow_project_url: str | None = None
     extra_reference_asset_ids: list[str] = []
     flow_audio_mode: str | None = None
+    flow_prompt_format: str | None = None
 
 
 class FlowAudioModeIn(BaseModel):
     flow_audio_mode: str = "silent_flow"
+
+
+class FlowPromptFormatIn(BaseModel):
+    flow_prompt_format: str = "paragraph"
 
 
 class FlowProjectUrlIn(BaseModel):
@@ -381,6 +543,16 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
             use_external_tts=use_ext_tts,
             flow_audio_mode=flow_audio_mode_val,
         )
+        flow_prompt_json = build_flow_scene_json_prompt(
+            sc,
+            video_format=project.format,
+            timing_data=timing_data,
+            emotion_cues=_em_cues,
+            props_instructions=_prop_instr,
+            packet_scene=_msc,
+            use_external_tts=use_ext_tts,
+            flow_audio_mode=flow_audio_mode_val,
+        )
         items.append(
             {
                 "scene_id": sc.id,
@@ -390,6 +562,7 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
                 "subject": sc.subject,
                 "flow_prompt": sc.flow_prompt,
                 "full_prompt": full_prompt,
+                "flow_prompt_json": flow_prompt_json,
                 "negative_prompt": sc.negative_prompt,
                 "word_count": stats["word_count"],
                 "estimated_speech_sec": stats["estimated_speech_sec"],
@@ -446,6 +619,7 @@ def get_project_flow_queue(project_id: int, db: Session = Depends(get_db)):
         "project_stage": project.stage,
         "flow_project_url": flow_project_url,
         "flow_audio_mode": get_flow_audio_mode(db, project.id),
+        "flow_prompt_format": get_flow_prompt_format(db, project.id),
         "available_references": available_references,
         "total_scenes": len(items),
         "verified_scenes": verified_scenes,
@@ -548,17 +722,34 @@ def prepare_scene_in_flow(scene_id: int, payload: SubmitSceneIn, db: Session = D
         if payload.flow_audio_mode and payload.flow_audio_mode.strip()
         else get_flow_audio_mode(db, scene.project_id)
     )
-    use_ext_tts = bool(brain and brain.voice_kit) or timing_data is not None
-    prompt_text = _build_full_flow_prompt(
-        scene,
-        video_format=project.format if project else "short",
-        timing_data=timing_data,
-        emotion_cues=em_cues,
-        props_instructions=prop_instr,
-        packet_scene=matched_sc,
-        use_external_tts=use_ext_tts,
-        flow_audio_mode=chosen_audio_mode,
+    chosen_prompt_format = (
+        payload.flow_prompt_format.strip().lower()
+        if payload.flow_prompt_format and payload.flow_prompt_format.strip()
+        else get_flow_prompt_format(db, scene.project_id)
     )
+    use_ext_tts = bool(brain and brain.voice_kit) or timing_data is not None
+    if chosen_prompt_format == "json":
+        prompt_text = build_flow_scene_json_prompt(
+            scene,
+            video_format=project.format if project else "short",
+            timing_data=timing_data,
+            emotion_cues=em_cues,
+            props_instructions=prop_instr,
+            packet_scene=matched_sc,
+            use_external_tts=use_ext_tts,
+            flow_audio_mode=chosen_audio_mode,
+        )
+    else:
+        prompt_text = _build_full_flow_prompt(
+            scene,
+            video_format=project.format if project else "short",
+            timing_data=timing_data,
+            emotion_cues=em_cues,
+            props_instructions=prop_instr,
+            packet_scene=matched_sc,
+            use_external_tts=use_ext_tts,
+            flow_audio_mode=chosen_audio_mode,
+        )
     if not prompt_text:
         raise HTTPException(status_code=400, detail="Scene has no Flow prompt yet. Complete Visual Direction first.")
 
@@ -1125,6 +1316,15 @@ def save_project_flow_audio_mode(project_id: int, payload: FlowAudioModeIn, db: 
     saved = set_flow_audio_mode(db, project_id, payload.flow_audio_mode)
     db.commit()
     return {"project_id": project_id, "flow_audio_mode": saved}
+
+
+@router.put("/projects/{project_id}/flow-prompt-format")
+def save_project_flow_prompt_format(project_id: int, payload: FlowPromptFormatIn, db: Session = Depends(get_db)):
+    if not db.query(Project).filter_by(id=project_id).first():
+        raise HTTPException(status_code=404, detail="Project not found.")
+    saved = set_flow_prompt_format(db, project_id, payload.flow_prompt_format)
+    db.commit()
+    return {"project_id": project_id, "flow_prompt_format": saved}
 
 
 @router.get("/downloads-config")
